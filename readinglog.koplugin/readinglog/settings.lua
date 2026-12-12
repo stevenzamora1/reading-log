@@ -72,7 +72,12 @@ function S.open(ctx, title, rows_fn, all)
         S.open(ctx, title, rows_fn, all)
     end
     local rows = rows_fn(api)
-    rows[#rows + 1] = { { text = T("Close"), callback = function() api.close() end } }
+    -- a list that ends in Back (to the menu it came from) needs no Close too
+    local last = rows[#rows]
+    local ends_back = type(last) == "table" and #last == 1 and type(last[1]) == "table" and last[1].text == T("Back")
+    if not ends_back then
+        rows[#rows + 1] = { { text = T("Close"), callback = function() api.close() end } }
+    end
     dialog = ButtonDialog:new{
         title = title, title_align = "center", width_factor = 0.86, buttons = rows,
     }
@@ -228,6 +233,8 @@ function S.pick(ctx, api, label, options, current, on_pick)
                 for _, opt in ipairs(options) do
                     rows[#rows + 1] = { {
                         text = ((opt[1] == current) and CHECK or "") .. shorten(opt[2], 44),
+                        -- a font's name in that font (its file, as the third field)
+                        font_face = type(opt[3]) == "string" and opt[3] or nil,
                         callback = function()
                             on_pick(opt[1])
                             sub.close()
@@ -412,6 +419,42 @@ local function styleTheme(id)
     local th = A.THEMES[id]
     return th and th.pack ~= nil or false
 end
+-- Your mix: the looks you picked card by card (a chess board here, hearts
+-- there). Choosing a style sets every card's look, so the mix is kept
+-- first, and "Your mix" in Style puts it back.
+local function lookKeys()
+    local keys, seen = {}, {}
+    local function add(list)
+        for _, kv in ipairs(list or {}) do
+            if not seen[kv[1]] then seen[kv[1]] = true; keys[#keys + 1] = kv[1] end
+        end
+    end
+    add(CUTE); add(CYBER); add(ACADEMIA)
+    if A.packs then
+        for _, id in ipairs(A.packs.ids()) do
+            local p = A.packs.get(id)
+            if p then add(p.looks) end
+        end
+    end
+    return keys
+end
+local function currentMix()
+    local mix, any = {}, false
+    for _, k in ipairs(lookKeys()) do
+        local v = A.get(k)
+        if v ~= nil then mix[k] = v; any = true end
+    end
+    return any and mix or nil
+end
+local function isOwnMix()
+    local saved = A.get("own_looks", nil)
+    if type(saved) ~= "table" or A.get("style_pack", nil) then return false end
+    for _, k in ipairs(lookKeys()) do
+        if A.get(k) ~= saved[k] then return false end
+    end
+    return true
+end
+
 function A.styleNow()
     pcall(fillAddedLooks)
     local p = A.packs and A.packs.active()
@@ -426,13 +469,31 @@ function A.styleNow()
     if cute == #CUTE then return "cute" end
     if cyber == #CYBER then return "cyber" end
     if acad == #ACADEMIA then return "academia" end
-    if cute == 0 and cyber == 0 and acad == 0 then return "default" end
+    if cute == 0 and cyber == 0 and acad == 0 and not currentMix() then return "default" end
+    if isOwnMix() then return "own" end
     return "mixed"
 end
 function A.setStyle(v)
+    -- leaving looks picked card by card: keep them as Your mix
+    if v ~= "own" then
+        local ok, now = pcall(A.styleNow)
+        if ok and now == "mixed" then
+            local mix = currentMix()
+            if mix then A.set("own_looks", mix) end
+        end
+    end
     local pack = packOf(v)
     local list = (v == "cute" and CUTE) or (v == "cyber" and CYBER) or (v == "academia" and ACADEMIA) or (pack and pack.looks) or nil
-    for _, l in ipairs({ CUTE, CYBER, ACADEMIA }) do for _, kv in ipairs(l) do A.set(kv[1], nil) end end
+    if v == "own" then
+        local saved = A.get("own_looks", nil)
+        list = {}
+        if type(saved) == "table" then
+            for _, k in ipairs(lookKeys()) do
+                if saved[k] ~= nil then list[#list + 1] = { k, saved[k] } end
+            end
+        end
+    end
+    for _, k in ipairs(lookKeys()) do A.set(k, nil) end
     local was = A.packs and A.packs.active()
     if was then for _, kv in ipairs(was.looks) do A.set(kv[1], nil) end end
     A.set("style_pack", pack and pack.id or nil)
@@ -441,7 +502,7 @@ function A.setStyle(v)
     if own then
         -- the theme and accents from before (kept when going from one such
         -- style straight to another)
-        if not styleTheme(A.themeId()) then
+        if not styleTheme(A.dayThemeId()) then
             A.set("style_before", { theme = A.get("theme", nil) or false, accent = A.get("accent", nil) or false,
                 accent2 = A.get("accent2", nil) or false })
         end
@@ -455,7 +516,7 @@ function A.setStyle(v)
         -- before (the theme was picked by hand, or by an older version),
         -- it goes back to the default theme.
         local before = A.get("style_before", nil)
-        if styleTheme(A.themeId()) then
+        if styleTheme(A.dayThemeId()) then
             if type(before) == "table" then
                 A.set("theme", before.theme or nil)
                 A.set("accent", before.accent or nil)
@@ -486,7 +547,7 @@ function A.colourOptions()
     if own and A.THEMES[own] then
         out[#out + 1] = { "style", T("The style's") .. " (" .. A.THEMES[own].label .. ")" }
     end
-    local cur = A.themeId()
+    local cur = A.dayThemeId()
     local listed = cur == own
     for _, id in ipairs(PLAIN_THEMES) do
         out[#out + 1] = { id, A.THEMES[id].label }
@@ -502,7 +563,8 @@ function A.fontOptions()
     local out = {}
     if A.styleSerif() then out[#out + 1] = { "style", T("The style's") } end
     out[#out + 1] = { "ui", T("Your UI font") }
-    for _, f in ipairs(A.fontChoices()) do out[#out + 1] = { "font:" .. f[1], f[2] } end
+    -- (each font's name is shown in that font: the third field, its file)
+    for _, f in ipairs(A.fontChoices()) do out[#out + 1] = { "font:" .. f[1], f[2], f[1] } end
     return out
 end
 function A.fontNow()
@@ -522,6 +584,49 @@ function A.setFont(v)
     end
 end
 
+-- In night mode, one choice: Automatic (White turns over with the screen,
+-- other colours keep their look), turn over with the screen, the same as by
+-- day, or other colours for the night ("c:<colours>", shown as they are).
+-- Kept as night_look (auto / turn / keep) and night_theme (the colours).
+function A.nightOptions()
+    local out = { { "auto", T("Automatic") }, { "turn", T("Turn over with the screen") }, { "keep", T("Same as by day") } }
+    local seen = {}
+    for _, o in ipairs((A.colourOptions())) do
+        out[#out + 1] = { "c:" .. o[1], o[2] }
+        seen[o[1] == "style" and (A.styleThemeId() or "") or o[1]] = true
+    end
+    -- the colours of every other style too (built in, then downloaded)
+    local others = { STYLE_THEME.cyber, STYLE_THEME.academia }
+    if A.packs then
+        for _, id in ipairs(A.packs.ids()) do
+            local p = A.packs.get(id)
+            if p and p.theme_id then others[#others + 1] = p.theme_id end
+        end
+    end
+    for _, tid in ipairs(others) do
+        if A.THEMES[tid] and not seen[tid] then
+            seen[tid] = true
+            out[#out + 1] = { "c:" .. tid, A.tr(T("%1 colours"), A.THEMES[tid].label) }
+        end
+    end
+    return out
+end
+function A.nightNow()
+    local n = A.get("night_theme", nil)
+    if n == "style" or (n and A.THEMES[n]) then return "c:" .. n end
+    return A.nightSetting()
+end
+function A.setNight(v)
+    local colours = type(v) == "string" and v:match("^c:(.+)$")
+    if colours and (colours == "style" or A.THEMES[colours]) then
+        A.set("night_theme", colours)
+        A.set("night_look", nil)
+    else
+        A.set("night_theme", nil)
+        A.set("night_look", (v == "turn" or v == "keep") and v or nil)
+    end
+end
+
 function A.setColours(v)
     if v == "style" then v = A.styleThemeId() end
     if v and A.THEMES[v] then A.set("theme", v) end
@@ -530,6 +635,8 @@ end
 -- Every style to choose from: the four built in, then the downloaded ones.
 function A.styleOptions()
     local out = { { "default", T("Default") }, { "cute", T("Cute") }, { "cyber", T("Cyber") }, { "academia", T("Dark Academia") } }
+    -- the looks you picked card by card, kept when you chose a style
+    if type(A.get("own_looks", nil)) == "table" then out[#out + 1] = { "own", T("Your mix") } end
     if A.packs then
         -- built-in styles taken off the list (unless one is on now)
         local now = A.styleNow()
@@ -628,6 +735,8 @@ ROWS.activity = function(env, api, ctx)
         rows[#rows + 1] = S.radio(api, { { 7, T("7 days") }, { 14, T("14 days") }, { 30, T("30 days") } },
             tonumber(env.cfg("streak_goal", 7)) or 7, function(v) env.setcfg("streak_goal", v) end)
     end
+    rows[#rows + 1] = S.graceHeader()
+    rows[#rows + 1] = S.graceRow(api)
     return addAll(rows, S.shapeRows(api, ctx))
 end
 
@@ -681,7 +790,22 @@ ROWS.streak_flame = function(env, api)
         S.header(T("Look")),
         S.radio(api, { { "flame", T("Flame") }, { "heart", T("Heart on fire") }, { "neon", T("Neon flame") }, { "candle", T("Candle") } },
             env.cfg("look", "flame"), function(v) env.setcfg("look", v ~= "flame" and v or nil) end),
+        S.graceHeader(),
+        S.graceRow(api),
     }
+end
+
+-- Streak grace, shared with Tools > Your reading: days in a row without
+-- reading before a streak breaks (0 as it comes)
+function S.graceHeader() return S.header(T("Streak grace: days you can skip")) end
+function S.graceRow(api)
+    return S.radio(api, { { 0, T("Off") }, { 1, T("1 day") }, { 2, T("2 days") }, { 3, T("3 days") } },
+        math.floor(tonumber(A.get("streak_grace", 0)) or 0), function(v)
+            A.set("streak_grace", v ~= 0 and v or nil)
+            pcall(D.invalidate)
+            A.epoch = (A.epoch or 0) + 1
+            A.setEpoch = (A.setEpoch or 0) + 1
+        end)
 end
 
 ROWS.letter_board = function(env, api)
@@ -984,7 +1108,47 @@ function S.controlButton(ctx, i, back)
                 return list
             end)
         end } }
-        -- a picture of your own instead of the icon: any PNG or JPEG on the device
+        -- one of KOReader's icons (with an icon pack such as Solar installed,
+        -- its icons, which live in koreader/icons and win over KOReader's)
+        local function useImage(path)
+            local copy = {}
+            for k, val in pairs(current()) do copy[k] = val end
+            copy.image = path
+            A.setControlButton(i, copy)
+            S.reload(ctx)
+            S.controlButton(ctx, i, back)
+        end
+        rows[#rows + 1] = { { text = T("KOReader's icons") .. ELLIPSIS, callback = function()
+            api.close()
+            local RP = A.readerPanel and A.readerPanel()
+            if not RP then return S.controlButton(ctx, i, back) end
+            local UIManager = require("ui/uimanager")
+            local ButtonDialog = require("ui/widget/buttondialog")
+            local names, seen = {}, {}
+            -- your own (koreader/icons: an icon pack's) first, then KOReader's
+            for _, n in ipairs(RP.ownIcons()) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
+            for _, n in ipairs(RP.KO_ICONS) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
+            local dialog
+            local list, line = {}, {}
+            for _, name in ipairs(names) do
+                local path = RP.koIconPath(name)
+                if path then
+                    line[#line + 1] = { icon = name, callback = function()
+                        UIManager:close(dialog)
+                        useImage(path)
+                    end }
+                    if #line == 6 then list[#list + 1] = line; line = {} end
+                end
+            end
+            if #line > 0 then list[#list + 1] = line end
+            list[#list + 1] = { { text = T("Back"), callback = function()
+                UIManager:close(dialog)
+                S.controlButton(ctx, i, back)
+            end } }
+            dialog = ButtonDialog:new{ title = T("KOReader's icons"), title_align = "center", buttons = list }
+            UIManager:show(dialog)
+        end } }
+        -- a picture of your own instead of the icon: any PNG, JPEG or SVG on the device
         local pic_name = e.image and (e.image:match("([^/]+)$") or e.image)
         rows[#rows + 1] = { { text = (pic_name and (T("Picture: ") .. pic_name) or T("Use a picture")) .. ELLIPSIS,
             callback = function()
@@ -998,12 +1162,12 @@ function S.controlButton(ctx, i, back)
                     start = okd and DataStorage:getDataDir() or "/"
                 end
                 UIManager:show(PathChooser:new{
-                    title = T("Pick a PNG or JPEG"),
+                    title = T("Pick a PNG, JPEG or SVG"),
                     select_directory = false, select_file = true, show_files = true,
                     path = start,
                     file_filter = function(name)
                         local n = name:lower()
-                        return n:match("%.png$") ~= nil or n:match("%.jpe?g$") ~= nil
+                        return n:match("%.png$") ~= nil or n:match("%.jpe?g$") ~= nil or n:match("%.svg$") ~= nil
                     end,
                     onConfirm = function(path)
                         local copy = {}
@@ -1414,17 +1578,38 @@ end
 
 -- Tick which of the collection's books are the club's picks for a month.
 -- The arrows step to other months, so next month's can be lined up early.
-local function clubPicks(ctx, env, back)
-    local offset = 0
+local function clubPicks(ctx, env, back, start)
+    local offset = tonumber(start) or 0
     local function show()
         local key, when = P.bookclub.monthKey(offset)
         local label = A.date("%B", when) .. " " .. os.date("%Y", when)
-        S.open(ctx, T("Book club picks"), function(sub)
-            local st = P.bookclub.state(env)
+        local plan = env.name == "tbr_year"
+        S.open(ctx, plan and T("TBR year") or T("Book club picks"), function(sub)
+            local st
+            if plan then
+                local list, coll = P.tbr_year.books(env)
+                st = coll and { books = list } or nil
+            else
+                st = P.bookclub.state(env)
+            end
             local all = env.cfg("picks", nil)
             if type(all) ~= "table" then all = {} end
             local chosen = {}
             for _, fp in ipairs(type(all[key]) == "table" and all[key] or {}) do chosen[fp] = true end
+            -- where each book is already planned, so it isn't put in twice
+            local where = {}
+            local this_y = key:sub(1, 4)
+            local keys = {}
+            for k in pairs(all) do keys[#keys + 1] = k end
+            table.sort(keys)
+            for _, k in ipairs(keys) do
+                local ky, km = tostring(k):match("^(%d%d%d%d)%-(%d%d)$")
+                if ky and k ~= key and type(all[k]) == "table" then
+                    local when_k = os.time{ year = tonumber(ky), month = tonumber(km), day = 15, hour = 12 }
+                    local lab = ky == this_y and A.date("%b", when_k) or (A.date("%b", when_k) .. " " .. ky)
+                    for _, fp in ipairs(all[k]) do where[fp] = where[fp] or lab end
+                end
+            end
             local rows = { {
                 { text = "\xE2\x80\xB9", callback = function() offset = offset - 1; sub.close(); show() end },
                 { text = label, enabled = false },
@@ -1432,8 +1617,10 @@ local function clubPicks(ctx, env, back)
             } }
             local books = st and st.books or {}
             for _, b in ipairs(books) do
+                local note = (not chosen[b.fp] and where[b.fp]) and ("  \xC2\xB7  " .. where[b.fp])
+                    or ((plan and b.finished) and ("  \xC2\xB7  " .. T("Read")) or "")
                 rows[#rows + 1] = { {
-                    text = (chosen[b.fp] and CHECK or "") .. shorten(b.title, 40),
+                    text = (chosen[b.fp] and CHECK or "") .. shorten(b.title, 40) .. note,
                     callback = function()
                         -- keep the picks in the collection's own order
                         local list = {}
@@ -1451,7 +1638,8 @@ local function clubPicks(ctx, env, back)
                 } }
             end
             if #books == 0 then
-                rows[#rows + 1] = S.header(st and T("No books in the collection yet") or T("No book club collection yet"))
+                rows[#rows + 1] = S.header(st and T("No books in the collection yet")
+                    or (plan and T("No collection yet") or T("No book club collection yet")))
             end
             rows[#rows + 1] = { { text = T("Back"), callback = function() sub.close(); back() end } }
             return rows
@@ -1460,21 +1648,68 @@ local function clubPicks(ctx, env, back)
     show()
 end
 
+A.clubPicks = function(ctx, env, back, start) return clubPicks(ctx, env, back or function() end, start) end
+
 ROWS.bookclub = function(env, api, ctx)
     local _, when = P.bookclub.monthKey(0)
     return {
+        S.header(T("Show")),
+        S.radio(api, { { "month", T("This month") }, { "year", T("The whole year") } }, env.cfg("view", "month"),
+            function(v) env.setcfg("view", v ~= "month" and v or nil) end),
         S.pick(ctx, api, T("Collection"), collectionOptions(), P.bookclub.collection(env),
             function(v) env.setcfg("coll", v) end),
         { { text = A.tr("%1's books", A.date("%B", when)) .. ELLIPSIS, callback = function()
             api.close()
             clubPicks(ctx, env, api.again)
         end } },
-        S.input(api, T("Title"), env.cfg("title", T("Book club")), function(v) env.setcfg("title", v) end,
+        S.input(api, T("Title"), env.cfg("title", (env.name and A.panels[env.name] and A.panels[env.name].title) or T("Book club")), function(v) env.setcfg("title", v) end,
             { hint = T("e.g. Book club"), empty_label = T("Book club") }),
         S.header(T("Look")),
         S.radio(api, { { "classic", T("Classic") }, { "garden", T("Garden") }, { "stream", T("Data stream") }, { "ledger", T("Ledger") } }, env.cfg("look", "classic"),
             function(v) env.setcfg("look", v ~= "classic" and v or nil) end),
     }
+end
+
+ROWS.tbr_year = function(env, api, ctx)
+    local t = os.date("*t")
+    local start = env.cfg("start", "this")
+    return {
+        S.pick(ctx, api, T("Collection"), collectionOptions(), P.tbr.collection(env), function(v) env.setcfg("coll", v) end),
+        { { text = T("Choose the books for each month") .. ELLIPSIS, callback = function()
+            api.close()
+            -- from January of the year the card opens on, if that's next year
+            clubPicks(ctx, env, api.again, start == "next" and (13 - t.month) or 0)
+        end } },
+        S.input(api, T("Title"), env.cfg("title", T("TBR year")), function(v) env.setcfg("title", v) end,
+            { hint = T("e.g. 2027 TBR"), empty_label = T("TBR year") }),
+        S.header(T("Opens on")),
+        S.radio(api, { { "this", T("This year") }, { "next", T("Next year") } }, start,
+            function(v)
+                env.setcfg("start", v ~= "this" and v or nil)
+                A.state[(env.name or "tbr_year") .. "_yoff"] = nil
+            end),
+    }
+end
+
+-- Year in review: the books taken out of it, tapped to put back
+ROWS.recap = function(env, api, ctx)
+    local rows = { S.header(T("Hidden from the recap")) }
+    local hidden = D.recapHidden()
+    local list = {}
+    for key, title in pairs(hidden) do list[#list + 1] = { key = key, title = tostring(title) } end
+    table.sort(list, function(a, b) return a.title:lower() < b.title:lower() end)
+    for _, h in ipairs(list) do
+        rows[#rows + 1] = { { text = A.tr(T("Show %1 again"), h.title), callback = function()
+            local all = {}
+            for k, v in pairs(D.recapHidden()) do all[k] = v end
+            all[h.key] = nil
+            A.set("recap_hidden", next(all) and all or nil)
+            api.close()
+            if api.again then api.again() end
+        end } }
+    end
+    if #list == 0 then rows[#rows + 1] = S.header(T("None: tap a book on Every book finished or the shelf to hide it")) end
+    return rows
 end
 
 ROWS.week_rings = function(env, api, ctx)
@@ -1600,10 +1835,14 @@ function S.look(ctx, back, o)
         local colours, colour_on = A.colourOptions()
         local a1, a2 = A.accentIds()
         local matched = A.get("accent2", nil) == nil
+        local styles, style_now = A.styleOptions(), A.styleNow()
+        if style_now == "mixed" then styles[#styles + 1] = { "mixed", T("Mixed") } end
         local rows = {
-            S.header(T("Style")),
-            S.header(T("Colours")),
-            S.radio(api, colours, colour_on, A.setColours),
+            -- one row each, tapped to choose (like Font)
+            S.pick(ctx, api, T("Style"), styles, style_now,
+                function(v) if v ~= "mixed" then A.setStyle(v); reloadAll(ctx) end end),
+            S.moreStylesRow(api, ctx),
+            S.pick(ctx, api, T("Colours"), colours, colour_on, function(v) A.setColours(v); reloadAll(ctx) end),
             -- Two accent colours, used for labels, rings, bars and buttons.
             -- A card's own "Card colour" setting decides which of the two leads.
             -- (side by side on one row)
@@ -1621,6 +1860,9 @@ function S.look(ctx, back, o)
         rows[#rows + 1] = S.header(T("Screen"))
         rows[#rows + 1] = S.radio(api, { { "auto", T("Automatic") }, { "color", T("Colour") }, { "bw", T("Black and white") } },
             A.screenMode(), function(v) A.set("screen_mode", v ~= "auto" and v or nil) end)
+        -- Night mode: the cards keep their colours, or turn over like the rest
+        rows[#rows + 1] = S.pick(ctx, api, T("In night mode"), A.nightOptions(), A.nightNow(),
+            function(v) A.setNight(v); reloadAll(ctx) end)
         -- The cards' font: the style's own serif (a style that has one, on
         -- any of its colours), your UI font, or any font on the reader
         rows[#rows + 1] = S.pick(ctx, api, T("Font"), A.fontOptions(), A.fontNow(),
@@ -1634,7 +1876,7 @@ function S.look(ctx, back, o)
         end
         -- A style with its own page colour: paint it behind the Dashboard's
         -- cards, or leave the home screen's own background there
-        if A.theme().page and A.THEMES[A.themeId()].own then
+        if A.theme().page and A.THEMES[A.dayThemeId()].own then
             rows[#rows + 1] = S.header(T("Behind the Dashboard's cards"))
             rows[#rows + 1] = S.radio(api, { { "style", T("The style's colour") }, { "home", T("Your home screen's") } },
                 A.get("style_page", "style"), function(v) A.set("style_page", v ~= "style" and v or nil) end)
@@ -1642,20 +1884,11 @@ function S.look(ctx, back, o)
         -- Cards placed on their own on the home screen (not in the
         -- Dashboard): the app's own look, or the theme's frame. Only with a
         -- style that leaves the choice (the others always frame them).
-        if not A.THEMES[A.themeId()].own then
+        if not A.THEMES[A.dayThemeId()].own then
             rows[#rows + 1] = S.header(T("Cards on their own"))
             rows[#rows + 1] = S.radio(api, { { "native", A.host.KIND == "bookshelf" and T("Match Bookshelf") or T("Plain, like your home screen") }, { "framed", T("Framed, in the colours") } },
                 A.standaloneNative() and "native" or "framed",
                 function(v) A.set("standalone", v ~= "native" and v or nil) end)
-        end
-        -- the Style choice (built in and downloaded) and Get more styles...
-        for i, row in ipairs(rows) do
-            if row._sui and row._sui.kind == "header" and row._sui.text == T("Style") then
-                local add = S.styleRadios(api, ctx)
-                add[#add + 1] = S.moreStylesRow(api, ctx)
-                for k = #add, 1, -1 do table.insert(rows, i + 1, add[k]) end
-                break
-            end
         end
         if back then
             rows[#rows + 1] = { { text = T("Back"), callback = function() api.close(); back() end } }
@@ -1945,23 +2178,114 @@ function S.card(name, ctx, env_fn, back)
     show()
 end
 
--- ─── a book's dates, by hand ─────────────────────────────────────────────────
--- Tools > Reading Log > Change a book's dates: pick a book (the reading
--- history, newest first), then its start and finish dates.
+-- ─── Your books ──────────────────────────────────────────────────────────────
+-- Tools > Reading Log > Your books: every book (the statistics, deleted ones
+-- too, the reading history, and books added by hand), A to Z or most recent
+-- first, all years or one; a book's page: its start and finish dates, hidden
+-- from your stats or from the recap, its statistics deleted. And a book
+-- added by hand.
 
-function S.bookDates(ctx, fp, back)
-    local info = D.info(fp)
-    S.open(ctx, info.title or fp:match("[^/]+$"), function(api)
-        local cur = D.bookDates(fp)
-        local rows = {
-            S.header(T("Leave a date unset to use the reading statistics and your home screen's.")),
-            S.date(api, T("Started"), cur.start, function(v) D.setBookDates(fp, v, cur.finish) end),
-            S.date(api, T("Finished"), cur.finish, function(v) D.setBookDates(fp, cur.start, v) end),
-        }
-        if cur.start or cur.finish then
-            rows[#rows + 1] = { { text = T("Clear both dates"), callback = function()
-                D.setBookDates(fp, nil, nil)
+local function ymdShown(v)
+    local y, m, d = A.parseYmd(v)
+    return y and (d .. " " .. A.date("%b", os.time{ year = y, month = m, day = d, hour = 12 }) .. " " .. y) or nil
+end
+
+-- the dates of a book: by hand for an added one, else Your books' dates
+local function datesOf(b)
+    if b.added then
+        for _, e in ipairs(D.addedBooks()) do
+            if e.id == b.added then return { start = e.start, finish = e.finish }, e end
+        end
+        return {}, nil
+    end
+    return D.bookDates(b.dates_key), nil
+end
+local function setDates(b, start, finish)
+    if b.added then
+        local _, e = datesOf(b)
+        if e then
+            local copy = {}
+            for k, v in pairs(e) do copy[k] = v end
+            copy.start, copy.finish = start, finish
+            D.saveAddedBook(copy)
+        end
+    else
+        D.setBookDates(b.dates_key, start, finish, b)
+    end
+    D.booksChanged()
+end
+
+local function confirm(text, ok_text, fn)
+    local UIManager = require("ui/uimanager")
+    UIManager:show(require("ui/widget/confirmbox"):new{ text = text, ok_text = ok_text, ok_callback = fn, modal = true })
+end
+
+function S.bookPage(ctx, b, back)
+    local UIManager = require("ui/uimanager")
+    local function again() S.bookPage(ctx, b, back) end
+    S.open(ctx, b.title or "?", function(api)
+        local cur = datesOf(b)
+        -- what is known of it
+        local bits = {}
+        if b.author then bits[#bits + 1] = b.author end
+        local ys = {}
+        for y in pairs(b.years or {}) do ys[#ys + 1] = y end
+        table.sort(ys)
+        if #ys > 0 then bits[#bits + 1] = A.tr(T("read in %1"), table.concat(ys, ", ")) end
+        if b.added then bits[#bits + 1] = T("added by hand")
+        elseif not b.fp then bits[#bits + 1] = T("not on this device") end
+        local rows = {}
+        if #bits > 0 then rows[#rows + 1] = S.header(table.concat(bits, "  \xC2\xB7  ")) end
+        -- its status, as KOReader's book menu sets it (a book on the device)
+        if b.fp and D.fileExists(b.fp) then
+            local _, status = D.progress(b.fp)
+            local opts = { { "new", T("Unopened") }, { "reading", T("Reading") }, { "on_hold", T("On hold") }, { "finished", T("Finished") } }
+            rows[#rows + 1] = S.pick(ctx, api, T("Status"), opts, status or "new", function(v)
+                D.setStatus(b.fp, v)
+                D.booksChanged()
+            end)
+        end
+        rows[#rows + 1] = S.date(api, T("Started"), cur.start, function(v) setDates(b, v, cur.finish) end)
+        rows[#rows + 1] = S.date(api, T("Finished"), cur.finish, function(v) setDates(b, cur.start, v) end)
+        if (cur.start or cur.finish) and not b.added then
+            rows[#rows + 1] = { { text = T("Clear both dates (use the statistics)"), callback = function()
+                setDates(b, nil, nil)
                 api.changed()
+            end } }
+        end
+        -- hidden from your stats, or from the recap only
+        local hid = D.isHidden(b)
+        rows[#rows + 1] = { { text = hid and T("Show in your stats again") or T("Hide from your stats"), callback = function()
+            D.setHidden(b, not hid)
+            D.booksChanged()
+            api.changed()
+        end } }
+        local rhid = D.recapHidden()[D.recapKey(b) or ""] ~= nil
+        rows[#rows + 1] = { { text = rhid and T("Show in the yearly recap again") or T("Hide from the yearly recap only"), callback = function()
+            D.recapHide(b, not rhid)
+            D.booksChanged()
+            api.changed()
+        end } }
+        if b.stats then
+            rows[#rows + 1] = { { text = T("Delete its statistics") .. ELLIPSIS, callback = function()
+                api.close()
+                confirm(A.tr(T("Delete all the reading statistics of \xE2\x80\x9C%1\xE2\x80\x9D?\n\nIts time and pages go from every card, as with KOReader's Reset statistics per book. This can't be undone."), b.title or "?"),
+                    T("Delete"), function()
+                        local ok, err = pcall(D.deleteBookStats, b.md5, b.title)
+                        if not ok then A.log("Your books: could not delete statistics", err) end
+                        D.booksChanged()
+                        if back then back() end
+                    end)
+            end } }
+        end
+        if b.added then
+            rows[#rows + 1] = { { text = T("Remove this book") .. ELLIPSIS, callback = function()
+                api.close()
+                confirm(A.tr(T("Remove \xE2\x80\x9C%1\xE2\x80\x9D from your books?"), b.title or "?"), T("Remove"), function()
+                    D.removeAddedBook(b.added)
+                    D.booksChanged()
+                    if back then back() end
+                end)
             end } }
         end
         if back then
@@ -1971,44 +2295,117 @@ function S.bookDates(ctx, fp, back)
     end, true)
 end
 
-function S.pickBookForDates(ctx)
+-- a book read elsewhere (on paper, on another reader): its title, author
+-- and pages, then its page to set its dates (finished today to start with)
+function S.addBook(ctx, back)
+    local UIManager = require("ui/uimanager")
+    local MultiInputDialog = require("ui/widget/multiinputdialog")
+    local dlg
+    dlg = MultiInputDialog:new{
+        title = T("Add a book"),
+        fields = {
+            { description = T("Title"), text = "", hint = T("Title") },
+            { description = T("Author"), text = "", hint = T("Author") },
+            { description = T("Pages"), text = "", hint = T("Pages"), input_type = "number" },
+        },
+        buttons = { {
+            { text = T("Cancel"), id = "close", callback = function() UIManager:close(dlg); if back then back() end end },
+            { text = T("Add"), is_enter_default = true, callback = function()
+                local f = dlg:getFields()
+                local title = f[1] and f[1]:match("^%s*(.-)%s*$") or ""
+                if title == "" then return end
+                local author = f[2] and f[2]:match("^%s*(.-)%s*$") or ""
+                local b = { id = tostring(os.time()) .. tostring(math.random(100, 999)), title = title,
+                    author = author ~= "" and author or nil, pages = tonumber(f[3]), finish = os.date("%Y-%m-%d") }
+                D.saveAddedBook(b)
+                D.booksChanged()
+                UIManager:close(dlg)
+                S.bookPage(ctx, { title = b.title, author = b.author, added = b.id, pages = b.pages,
+                    years = { [tonumber(os.date("%Y"))] = true } }, back)
+            end },
+        } },
+    }
+    UIManager:show(dlg)
+    dlg:onShowKeyboard()
+end
+
+-- the list: o = { sort = "az" | "recent", year = nil | y }
+function S.yourBooks(ctx, o)
+    o = o or { sort = "recent" }
     local Menu = require("ui/widget/menu")
     local UIManager = require("ui/uimanager")
     local Screen = A.screen()
-    local items, seen = {}, {}
-    local ok, rh = pcall(require, "readhistory")
-    local hist = ok and rh and type(rh.hist) == "table" and rh.hist or {}
-    local menu
-    local function again() S.pickBookForDates(ctx) end
-    for _, e in ipairs(hist) do
-        local fp = e.file
-        if fp and not seen[fp] and D.fileExists(fp) then
-            seen[fp] = true
-            local info = D.info(fp)
-            local set = D.bookDates(fp)
-            items[#items + 1] = {
-                text = (info.title or fp:match("[^/]+$")) .. ((set.start or set.finish) and "  \xE2\x9C\x8E" or ""),
-                mandatory = info.author,
-                callback = function()
-                    UIManager:close(menu)
-                    S.bookDates(ctx, fp, again)
-                end,
-            }
-            if #items >= 200 then break end
-        end
+    local all = D.yourBooks()
+    local function again() S.yourBooks(ctx, o) end
+    -- the years there are
+    local years_set = {}
+    for _, b in ipairs(all) do for y in pairs(b.years or {}) do years_set[y] = true end end
+    local years = {}
+    for y in pairs(years_set) do years[#years + 1] = y end
+    table.sort(years, function(a, b) return a > b end)
+    local shown = {}
+    for _, b in ipairs(all) do
+        if not o.year or (b.years and b.years[o.year]) then shown[#shown + 1] = b end
     end
-    if #items == 0 then
-        UIManager:show(require("ui/widget/infomessage"):new{ text = T("No books in your reading history yet.") })
-        return
+    if o.sort == "az" then
+        A.sortByTitle(shown, function(b) return b.title or "" end, 1)
+    else
+        table.sort(shown, function(a, b) return (a.last or 0) > (b.last or 0) end)
+    end
+    local menu
+    local items = {
+        { text = "+ " .. T("Add a book") .. ELLIPSIS, callback = function()
+            UIManager:close(menu)
+            S.addBook(ctx, again)
+        end },
+        { text = T("Sort") .. ": " .. (o.sort == "az" and T("A to Z") or T("Most recent first")), callback = function()
+            UIManager:close(menu)
+            o.sort = (o.sort == "az") and "recent" or "az"
+            again()
+        end },
+        { text = T("Year") .. ": " .. (o.year and tostring(o.year) or T("All years")), callback = function()
+            UIManager:close(menu)
+            local ButtonDialog = require("ui/widget/buttondialog")
+            local d
+            local rows, line = {}, {}
+            local function pick(y) return function() UIManager:close(d); o.year = y; again() end end
+            rows[1] = { { text = T("All years"), callback = pick(nil) } }
+            for _, y in ipairs(years) do
+                line[#line + 1] = { text = tostring(y), callback = pick(y) }
+                if #line == 4 then rows[#rows + 1] = line; line = {} end
+            end
+            if #line > 0 then rows[#rows + 1] = line end
+            rows[#rows + 1] = { { text = T("Cancel"), callback = function() UIManager:close(d); again() end } }
+            d = ButtonDialog:new{ title = T("Year"), title_align = "center", buttons = rows }
+            UIManager:show(d)
+        end, separator = true },
+    }
+    for _, b in ipairs(shown) do
+        local marks = {}
+        local dset = datesOf(b)
+        if dset.start or dset.finish then marks[#marks + 1] = "\xE2\x9C\x8E" end
+        if D.isHidden(b) then marks[#marks + 1] = T("hidden") end
+        if b.added then marks[#marks + 1] = T("added") elseif not b.fp then marks[#marks + 1] = T("deleted") end
+        items[#items + 1] = {
+            text = (b.title or "?") .. (#marks > 0 and ("  \xC2\xB7  " .. table.concat(marks, " \xC2\xB7 ")) or ""),
+            mandatory = b.author,
+            callback = function()
+                UIManager:close(menu)
+                S.bookPage(ctx, b, again)
+            end,
+        }
     end
     menu = Menu:new{
-        title = T("Change a book's dates"),
+        title = T("Your books") .. " (" .. #shown .. ")",
         item_table = items,
         width = Screen:getWidth(), height = Screen:getHeight(),
         covers_fullscreen = true, is_borderless = true, is_popout = false,
     }
     UIManager:show(menu)
+    return menu
 end
+-- (the name it had before)
+S.pickBookForDates = function(ctx) return S.yourBooks(ctx) end
 
 -- what counts as finished, on the cards that count finished books: one row
 -- that opens both settings (they're shared with Tools > Your reading)

@@ -184,7 +184,8 @@ function RP.ownIcons()
         local dir = require("datastorage"):getDataDir() .. "/icons"
         if lfs.attributes(dir, "mode") ~= "directory" then return end
         for f in lfs.dir(dir) do
-            local name = f:match("^(.+)%.svg$") or f:match("^(.+)%.png$")
+            -- (not the "._" files a Mac leaves beside each file it copies)
+            local name = f:sub(1, 2) ~= "._" and (f:match("^(.+)%.svg$") or f:match("^(.+)%.png$")) or nil
             if name then out[#out + 1] = name end
         end
         table.sort(out)

@@ -35,6 +35,12 @@ local View = InputContainer:extend{
     key = nil, -- "YYYY-MM-DD"
     list = nil,
     i = 1,     -- the book shown
+    -- (for other uses, such as a book of the Year in review: a heading in
+    -- place of the date, the figures for a book, and buttons under them,
+    -- { label, function(entry, view) })
+    header = nil,
+    cells = nil,
+    actions = nil,
 }
 
 -- An arrow, < (dir -1) or > (dir 1), centred on cx, cy.
@@ -59,18 +65,24 @@ local function draw(self, w)
     local info_h = px(230)
     local stats_h = px(130)
     local pager_h = n > 1 and px(100) or 0
+    local acts = self.actions or {}
+    local act_h = #acts > 0 and px(110) or 0
     local h
     if n == 0 then
         h = head_h + px(140)
     else
-        h = head_h + pad + cov_h + px(24) + info_h + stats_h + pager_h + px(16)
+        h = head_h + pad + cov_h + px(24) + info_h + stats_h + pager_h + act_h + px(16)
     end
     local c = A.canvas{ w = w, h = h, tone = tone, radius = px(28), border_w = max(2, px(3)) }
 
     -- the date, and the X
-    local y, m, d = self.key:match("^(%d+)-(%d+)-(%d+)$")
-    local when = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }
-    c:label(A.date("%A", when) .. " " .. tonumber(d) .. " " .. A.date("%B", when), px(34), w / 2, head_h / 2,
+    local heading = self.header
+    if not heading then
+        local y, m, d = self.key:match("^(%d+)-(%d+)-(%d+)$")
+        local when = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }
+        heading = A.date("%A", when) .. " " .. tonumber(d) .. " " .. A.date("%B", when)
+    end
+    c:label(heading, px(34), w / 2, head_h / 2,
         { bold = true, anchor = "c", valign = "mid", max_w = w - 2 * px(110) })
     local xr = px(20)
     local xc, yc = w - pad - xr, head_h / 2
@@ -122,11 +134,16 @@ local function draw(self, w)
     -- what the day did
     local sy = iy + info_h
     c:rect(pad, sy, w - 2 * pad, max(1, px(2)), rule)
-    local cells = {
-        { A.fmtMinutes((e.secs or 0) / 60), T("Time read") },
-        { A.thousands(e.pages or 0), T("Pages read") },
-    }
-    if e.pct then cells[#cells + 1] = { floor(e.pct * 100 + 0.5) .. "%", T("of the book") } end
+    local cells
+    if self.cells then
+        cells = self.cells(e)
+    else
+        cells = {
+            { A.fmtMinutes((e.secs or 0) / 60), T("Time read") },
+            { A.thousands(e.pages or 0), T("Pages read") },
+        }
+        if e.pct then cells[#cells + 1] = { floor(e.pct * 100 + 0.5) .. "%", T("of the book") } end
+    end
     local cw = (w - 2 * pad) / #cells
     for k, cell in ipairs(cells) do
         local ccx = pad + cw * (k - 0.5)
@@ -153,6 +170,24 @@ local function draw(self, w)
             c:frame(bx, mid - bh / 2, bw, bh, bh / 2, max(1, px(2)), col, tone.bg)
             chevron(c, bx + bw / 2, mid, r, dir, alw, col)
             c:region(id, bx - px(10), py, bw + px(20), pager_h)
+        end
+    end
+
+    -- the buttons, side by side
+    if #acts > 0 then
+        local ay = sy + stats_h + pager_h
+        c:rect(pad, ay, w - 2 * pad, max(1, px(2)), rule)
+        local gapb = px(16)
+        local bw = (w - 2 * pad - (#acts - 1) * gapb) / #acts
+        local bh = px(70)
+        for k, a in ipairs(acts) do
+            local bx = floor(pad + (k - 1) * (bw + gapb))
+            local by = ay + floor((act_h - bh) / 2)
+            local danger = a.danger
+            c:frame(bx, by, floor(bw), bh, bh / 2, max(2, px(3)), danger and (tone.accent or tone.fg) or tone.fg, tone.bg)
+            c:label(a[1], px(24), bx + bw / 2, by + bh / 2, { bold = true, anchor = "c", valign = "mid", max_w = bw - px(24),
+                color = danger and (tone.accent or tone.fg) or tone.fg })
+            c:region("act:" .. k, bx, by, floor(bw), bh)
         end
     end
     return c
@@ -239,6 +274,12 @@ function View:onReadingLogDayTap(_, ges)
     if p then region = hit(self.card.regions, p.x - self.cx, p.y - self.cy) end
     if region == "prev" then self:turn(-1) return true end
     if region == "next" then self:turn(1) return true end
+    local k = region and tonumber(region:match("^act:(%d+)$"))
+    if k and self.actions and self.actions[k] then
+        local e = self.list[self.i]
+        pcall(self.actions[k][2], e, self)
+        return true
+    end
     -- a tap inside the card that isn't on anything: leave it open
     if p and not region and self.card_dimen and self.card_dimen:contains(p) then return true end
     local e = region == "book" and self.list[self.i] or nil
@@ -250,9 +291,43 @@ function View:onReadingLogDayTap(_, ges)
     return true
 end
 
+-- Status (issue #7): the book's status set here, with KOReader's own
+-- Reading / On hold / Finished buttons (as its book menu does, keeping the
+-- book's note and rating); then every card worked out again.
+local function setStatus(e, v)
+    if not (e and e.fp and D.fileExists(e.fp)) then
+        local added = e and tostring(e.fp):sub(1, 6) == "added:"
+        UIManager:show(require("ui/widget/infomessage"):new{ timeout = 3,
+            text = added and T("A book you added by hand: its dates are in Tools > Reading Log > Your books.") or T("That file is no longer on the device") })
+        return
+    end
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    local ok_fm, FMU = pcall(require, "apps/filemanager/filemanagerutil")
+    if not (ok_ds and ok_fm and FMU.genStatusButtonsRow) then return end
+    local dlg
+    local row = FMU.genStatusButtonsRow(DocSettings:open(e.fp), function()
+        if dlg then UIManager:close(dlg) end
+        A.note("Book status changed:", tostring(e.title))
+        D.booksChanged()
+        v:close()
+    end)
+    dlg = require("ui/widget/buttondialog"):new{
+        -- (over this card, which stays on top of others)
+        modal = true,
+        title = e.title or T("Status"),
+        buttons = { row, { { text = T("Cancel"), callback = function() UIManager:close(dlg) end } } },
+    }
+    UIManager:show(dlg)
+end
+
 --- Show the books read on day `key` ("YYYY-MM-DD"): list = that day's entries.
-return function(ctx, key, list)
-    local v = View:new{ ctx = ctx, key = key, list = list or {} }
+return function(ctx, key, list, opts)
+    opts = opts or {}
+    -- every book card has Status first, then the caller's own buttons
+    local actions = { { T("Status"), setStatus } }
+    for _, a in ipairs(opts.actions or {}) do actions[#actions + 1] = a end
+    local v = View:new{ ctx = ctx, key = key, list = list or {}, i = opts.i or 1,
+        header = opts.header, cells = opts.cells, actions = actions }
     UIManager:show(v, "flashui", v.card_dimen, nil, nil, true)
     return v
 end

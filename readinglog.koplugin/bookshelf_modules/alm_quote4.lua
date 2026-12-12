@@ -7,4 +7,5 @@ if not A then
     A = assert(loadfile(dir .. "/../readinglog/init.lua"))("bookshelf")
     package.loaded["almanac_kit"] = A
 end
-return A.module("quote4")
+-- offered while Duplicate modules keeps it (Quote of the day: 4 or more)
+return A.dupOffered("quote4") and A.module("quote4") or {}

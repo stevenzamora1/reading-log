@@ -39,7 +39,7 @@ its box with a rounded panel and draws on that.
 local HOST_KIND = ...
 if HOST_KIND ~= "bookshelf" then HOST_KIND = "simpleui" end
 
-local A = { VERSION = "1.5.2", NAME = "Reading Log" }
+local A = { VERSION = "1.5.3", NAME = "Reading Log" }
 A.HOST_KIND = HOST_KIND
 A.HOST = HOST_KIND == "bookshelf" and "Bookshelf" or "Simple UI"
 
@@ -106,6 +106,9 @@ end
 function A.set(key, value)
     pcall(A.host.set, key, value)
     A.epoch = (A.epoch or 0) + 1
+    -- (settings only, not page turns: what the Year in review is worked
+    -- out from)
+    A.setEpoch = (A.setEpoch or 0) + 1
 end
 
 A.epoch = 0
@@ -220,11 +223,28 @@ end
 
 function A.toneLabel(key) return TONE_LABELS[A.toneKey(key)] end
 
-function A.themeId()
+--- The colours chosen in Styles and colours (by day).
+function A.dayThemeId()
     local id = A.get("theme", A.DEFAULT_THEME)
     id = THEME_ALIAS[id] or id
     if not A.THEMES[id] then id = A.DEFAULT_THEME end
     return id
+end
+--- Colours in night mode (issue #13): nil, the same as by day, or one of
+--- the colours ("style": the style's own).
+function A.nightThemeId()
+    local n = A.get("night_theme", nil)
+    if n == "style" then n = A.styleThemeId and A.styleThemeId() or nil end
+    n = n and (THEME_ALIAS[n] or n)
+    return (n and A.THEMES[n]) and n or nil
+end
+--- The colours the cards are drawn in now.
+function A.themeId()
+    if A.night() then
+        local n = A.nightThemeId()
+        if n then return n end
+    end
+    return A.dayThemeId()
 end
 
 -- The two accent families in use: the reader's picks, else the theme's own
@@ -276,6 +296,26 @@ end
 
 function A.inverted(c) return { 255 - c[1], 255 - c[2], 255 - c[3] } end
 
+-- Night mode: "keep" paints the cards so they look the same as by day;
+-- "turn" lets them turn over with the rest of the screen, white cards dark
+-- and dark cards light, like KOReader's own screens. "auto" (the default):
+-- the plain White colours turn over, every other style keeps its colours.
+function A.nightSetting()
+    local v = A.get("night_look", "auto")
+    return (v == "keep" or v == "turn") and v or "auto"
+end
+function A.nightLook()
+    local v = A.nightSetting()
+    if v == "auto" then
+        -- colours picked for night mode are shown as they are
+        if A.nightThemeId() then return "keep" end
+        return A.themeId() == "white" and "turn" or "keep"
+    end
+    return v
+end
+--- Night mode is on and the cards keep their day colours (are pre-inverted).
+function A.nightKeeps() return A.night() and A.nightLook() == "keep" end
+
 -- How the page will LOOK: dark when the page colour is dark, and dark when
 -- night mode turns a light page over.
 function A.pageLooksDark()
@@ -286,7 +326,7 @@ end
 -- Colour to paint so that it LOOKS like `rgb` on a canvas that is not
 -- pre-inverted (the dashboard's own tab bar and headings).
 function A.shown(rgb)
-    if A.night() then return A.inverted(rgb) end
+    if A.nightKeeps() then return A.inverted(rgb) end
     return rgb
 end
 
@@ -338,7 +378,7 @@ end
 function A.nativeTone(name)
     name = A.toneKey(name)
     local bg, fg = A.pageColors()
-    if A.night() then bg, fg = A.inverted(bg), A.inverted(fg) end
+    if A.nightKeeps() then bg, fg = A.inverted(bg), A.inverted(fg) end
     local tinted = (name == "tint" or name == "tint2")
     if tinted then bg = A.mix(bg, fg, A.luma(bg) < 128 and 0.12 or 0.07) end
     local t = buildTone(name, bg, fg, nil, nil)
@@ -643,6 +683,8 @@ end
 
 -- Outlined rounded rectangle: border colour outside, fill inside.
 function G.frame(bb, x, y, w, h, r, bw, border, fill, under, inv)
+    -- (no fill: an outline on what is underneath)
+    fill = fill or under or border
     G.rrect(bb, x, y, w, h, r, border, under, inv)
     G.rrect(bb, x + bw, y + bw, w - 2 * bw, h - 2 * bw, max(0, r - bw), fill, border, inv)
 end
@@ -1904,7 +1946,8 @@ local function canvasClass()
         -- night (every dark card, and every card of the newer themes) are
         -- painted pre-inverted.
         local tone = self.tone
-        self.inv = (Screen.night_mode and tone and (tone.dark or tone.fixed)) and true or false
+        -- (unless the reader has them turn over with the screen)
+        self.inv = (Screen.night_mode and tone and (tone.dark or tone.fixed) and A.nightLook() == "keep") and true or false
         -- Colour that sits under this canvas, in the canvas's own colour
         -- space. `page` = the Dashboard's page colour as it should LOOK, when
         -- this card is on one; otherwise the app's own background.
@@ -2348,7 +2391,7 @@ local function canvasClass()
     function C:paintKept(bb, x, y, px, py, pw, ph)
         local Screen = A.screen()
         local key = table.concat({ self:sigKey(), pw, ph, x - px, y - py, tostring(bb:getType()),
-            Screen.night_mode and "n" or "", Screen.sw_dithering and "d" or "", A.colorMode() and "c" or "" }, "\3")
+            Screen.night_mode and ("n" .. A.nightLook()) or "", Screen.sw_dithering and "d" or "", A.colorMode() and "c" or "" }, "\3")
         local samples = pcSamples(bb, px, py, pw, ph)
         local e = PC.map[key]
         if e and e.samples == samples then
@@ -2612,6 +2655,7 @@ local function part(name)
     if not chunk then error("almanac: cannot load " .. name .. ".lua: " .. tostring(err)) end
     return chunk(A)
 end
+A.part = part
 
 part(HOST_KIND == "bookshelf" and "host_bookshelf" or "host")
 -- English day and month names from KOReader's own translations (see i18n.lua)
@@ -2627,6 +2671,8 @@ part("settings")
 -- styles you can download (settings/readinglog/styles)
 part("stylepacks")
 part(HOST_KIND == "bookshelf" and "bookshelf" or "modules")
+-- more than one of a card (Tools > Reading Log > Duplicate modules)
+part("dupes")
 -- Reading Log's own windows: the full-screen dashboard and ZenOS's widgets
 if HOST_KIND ~= "bookshelf" then part("ownscreen") end
 
@@ -2673,6 +2719,18 @@ function A.readerPanel()
         if not _rpanel then A.log("reader panel could not be loaded:", r) end
     end
     return _rpanel or nil
+end
+
+-- Bookshelf's progress bars in your style (bars.lua): loaded the first
+-- time Bookshelf draws one with that on.
+local _bars
+function A.bars()
+    if _bars == nil then
+        local ok, r = pcall(part, "bars")
+        _bars = (ok and type(r) == "table") and r or false
+        if not _bars then A.log("Bookshelf bars could not be loaded:", r) end
+    end
+    return _bars or nil
 end
 
 if HOST_KIND ~= "bookshelf" then part("menus") end

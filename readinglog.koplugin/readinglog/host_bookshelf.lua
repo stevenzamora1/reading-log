@@ -185,8 +185,18 @@ function H.cover() return false end
 function H.coverSettled() return "none" end
 
 local base_raw = H.rawCover
+-- fp -> the book's own cover image file, or false: looked up once a session
+-- (building a book's whole record for every cover drawn made a lot of
+-- garbage: hundreds of MB paging through the Year in review on a Kobo)
+local _cover_path = {}
 function H.rawCover(fp)
-    local meta = H.bookMeta(fp)
+    local path = _cover_path[fp]
+    if path == nil then
+        local meta = H.bookMeta(fp)
+        path = type(meta) == "table" and meta.cover_path or false
+        _cover_path[fp] = path
+    end
+    local meta = { cover_path = path or nil }
     local lfs = try("libs/libkoreader-lfs")
     if meta.cover_path and lfs and lfs.attributes(meta.cover_path, "mode") == "file" then
         local ok, bb = pcall(function()

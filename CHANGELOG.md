@@ -1,5 +1,167 @@
 # Changelog
 
+## 1.5.3
+
+- **Bookshelf progress bars in your style.** Tools > Reading Log > Bookshelf
+  progress bars in my style: the %bar in Bookshelf's home-screen lines is
+  drawn in the style your cards use, in your accent colours: a rounded bar
+  (Default), hearts (Cute), lit segments (Cyber), a brass ledger rule with a
+  diamond (Dark Academia), and for the downloaded styles silk and a spider
+  (Gothic), paw prints (Dachshund), pines (Forest), a wave and a fish
+  (Ocean), stars to a planet (Space), dripping honey (Honey), a string of
+  lights (Christmas) and snowflakes (Winter). A mix of your own follows its
+  rings. One line can use it on its own too: set its bar style to "Reading
+  Log". Off by default. Raise the bar's height (around 200%) so the pictures
+  have room; thin, vertical and reversed bars stay Bookshelf's.
+  On a dark shelf, an accent too dark to see is made lighter in its own
+  colour rather than washed out to grey.
+  They keep their colours on every shelf, wallpaper or not.
+- **Night mode: White cards go dark, or other colours at night** (issue #13).
+  With the White colours, the cards now turn over with the screen in night
+  mode, like the rest of KOReader; other colours keep their look. Styles and
+  colours > **In night mode** sets it: Automatic (that), Turn over with the
+  screen, Same as by day, or White, Dark or Paper (or the style's own) for
+  the night, shown as they are: White by day and Dark at night, say, or
+  any other style's colours (Cyber colours, Christmas colours). The
+  cards change over when night mode does. Covers keep their real colours.
+- **Styles and colours, tidier.** Style, Colours and In night mode are one
+  row each, like Font ("Style: Christmas"): tap to choose from the list.
+  Lists that end in Back no longer have a Close button too.
+- **Your mix.** Choosing a style sets every card's look, so looks picked card
+  by card (a chess board, book spines, hearts) were lost each time. They're
+  now kept, and Style > **Your mix** puts them back.
+- **Font list:** each font's name is shown in that font.
+- **Duplicate modules** (issue #10). Tools > Reading Log > Duplicate modules:
+  have more than one of a card, each with settings of its own.
+  - **Book club**: 1 to 4 (1 as it comes). Book club 2 has its own
+    collection, book of the month, title and look, so two clubs can sit on
+    the Dashboard side by side.
+  - **Decades**: 1 to 4 (1 as it comes), one collection each.
+  - **Quote of the day**: 1 to 4 (4 as it comes, as before). Lower it to
+    take the quote copies you don't use out of the lists.
+  The copies show up in the card lists of the Dashboard, Simple UI and
+  Bookshelf right after their first. KOReader asks to restart when a count
+  changes.
+- **Year in review** (new card, and a new Dashboard page, **Recap**): your
+  year page by page, turned with the arrows and dots at the bottom.
+  - **Overview:** books, hours, pages and reading days; hours each month
+    with the best and slowest picked out; tiles for best and slowest month,
+    longest streak, biggest day, when you read most (early bird to night
+    owl), longest sitting, top author, the book you spent most time with,
+    quickest and slowest reads, first and latest book, highlights.
+  - **Every book finished**, cover to cover. Tap a cover (or a spine on
+    the shelf) for its card, as on the cover calendar: the time and pages
+    you read it this year, when you finished it and how long it took. Its
+    buttons: **Hide from the recap** (out of its lists; its time stays in
+    the totals) and **Delete its statistics** (asks first; removes its time
+    and pages from every card, like KOReader's Reset statistics per book).
+    Hidden books are listed in the card's settings, a tap shows one again.
+  - **Your year on a shelf:** every book a spine, as thick as its pages and
+    coloured by genre; longest, shortest and average. Books with no genre
+    take your style's colours.
+  - **Where your time went:** a map of your genres, each block as big as
+    its share of your time (hours and %), and the one that grew over the
+    year ("a rising interest in ...").
+  - **Your people:** your top author, and your top five as piles of their
+    books, each as thick as the time spent in it.
+  - **On repeat:** the series you binged, its covers, how many books, how
+    many hours and how fast.
+  - **Where you lived:** the five books you spent most time in.
+  - **Your highlights:** a podium of your three most-highlighted books,
+    and a line from the most-highlighted one, framed.
+  - **Your pace:** a race, each book in its own lane as far along as its
+    pages an hour; your typical sitting, with every sitting by length.
+  - **When you read:** your day hour by hour (morning, afternoon, evening,
+    night), how your reading splits between them, the days of the week,
+    and every day of the year.
+  - **Milestones:** the year as a timeline (first book, 10th book, 1,000
+    pages, 100 hours, the streak, the biggest day, the goal).
+  - **This year vs last year:** the books as two piles, then the figures
+    with the change;
+    a year still going is compared with last year by the same date.
+  It works on the Dashboard, in Simple UI, in Bookshelf and on ZenOS's
+  Home (9/10 of it to start with; Size in its settings). It gathers
+  nothing until you tap its Start button (once a session), then shows
+  "Gathering your year…" for the few seconds it takes. Genres and series
+  come from your books' metadata (in Bookshelf, from the books in your
+  reading history). The page buttons at the bottom are big, in your style.
+  It takes its colours and corners from your style, and each style's own
+  look: in **Cute** the genres float as hearts, the charts are little books
+  with a heart on the best, the milestones and the page you're on are
+  hearts; in **Dark Academia** the genres are wax seals and the charts are
+  candles; in **Cyber** the genres are neon panels with cut corners,
+  scanlines and a meter, the tiles, podium and quote are neon panels, the
+  charts are segments and the milestones diamonds. The downloaded styles have their own things too: the genres
+  float as Christmas baubles, dachshund paw prints, forest leaves, gothic
+  roses, honeycomb cells, ocean bubbles or space planets (in Winter, your top three
+  genres build a snowman, biggest at the bottom), which also mark the milestones and the page you're on; and a
+  style's own chart bars (presents, trees, stars) show on its charts. (A
+  style can bring its own with recapMark in its draw.lua.)
+  Arrows at the top go back ten years (read straight from the statistics,
+  so older years work too). Pages with nothing to show are left out.
+- **Book club: this year's books.** With books chosen for this year's
+  months, the card's "x of N read" counts those, not the whole collection
+  (one collection can hold this year's and next year's books).
+- **Bigger covers in the year views** (TBR year, Book club's whole year):
+  less padding, a slimmer month name, and as many months across as gives
+  the biggest covers for the card's shape; a busy month fans its covers
+  out at full size.
+- **New module: TBR year.** Plan the books you want to read month by
+  month, this year or next: a tile for every month with its books, ticked
+  when read, and the year's tally. Pick its collection in its settings and
+  tap a month to choose its books (a book already planned for another month
+  says which). Opens on: This year or Next year. Dashboard, Simple UI,
+  Bookshelf and ZenOS.
+- **Book club: the whole year.** Book club settings > Show > The whole
+  year: a tile for each month with its picks, ticked when read, this month
+  framed, the year's tally, and arrows for earlier years and next year
+  (and later ones you've already chosen books for). Tap a month for
+  its books, or to choose them. Each copy (Book club 2 and on) can show its
+  own view, and now keeps its own look too (Data stream and Ledger only
+  ever applied to the first).
+- **Streak grace.** Tools > Reading Log > Your reading > Streak grace (also
+  in the Streak flame's and Activity rings' settings): how many days in a
+  row you can skip before your streak breaks. Off (as it comes), 1, 2 or 3
+  days. The streak counts the days you read; skipped days don't add to it.
+  Every streak follows it: the cards, the reader panel and the Year in
+  review's longest streak.
+- **Card lists A to Z.** Card settings, and the list for picking a row's
+  card, are sorted by name instead of page order.
+- **Your books** (was Change a book's dates). Tools > Reading Log > Your
+  reading > Your books: every book you've read (deleted ones too, from
+  KOReader's statistics) and the books you add by hand, A to Z or most
+  recent first, all years or one. A book's page: its status (Unopened,
+  Reading, On hold, Finished), its start and finish
+  dates (a deleted book's too), Hide from your stats (left out of the
+  books read, the covers, the lists and the Year in review; its reading
+  time stays in the days it was read), Hide from the yearly recap only,
+  and Delete its statistics. **Add a book** read on paper or another
+  reader (title, author, pages): it counts as read in the month of its
+  finish date, as a plain cover with its title.
+- **A book's status from its card** (issue #7). A book's card (a day of
+  the Cover calendar, a book of the Year in review) has a **Status** button:
+  Reading, On hold or Finished, set as KOReader's book menu does. Every card
+  follows at once. With "What counts as finished: Marked finished" (as it
+  comes), Reading Log counts the same books as Simple UI.
+- **Deleted books still count as finished.** KOReader's statistics keep every
+  book you've read, deleted or not, so a month's pages stayed but its books
+  read dropped to 0 once the files were gone. Now a finished book whose file
+  is gone still counts, in the month it was finished, with its title and
+  author (its cover shows as a plain card with the title):
+  - Reading Log keeps a log of every book it has counted as finished
+    (`finished_log` in its settings), so a book marked finished and then
+    deleted keeps its place.
+  - Books deleted before this update: the statistics show which ones were
+    read to the end, and those count.
+  - Tapping one says the file is no longer on the device.
+  - To take a deleted book out for good, reset its statistics (Reading
+    statistics > Reset statistics > Reset statistics per book): a finished
+    book whose file is gone counts only while the statistics still have it.
+- **Control centre: SVG icons and KOReader's icons.** A button's picture can
+  now be an SVG as well as a PNG or JPEG, and **KOReader's icons…** offers
+  every icon in `koreader/icons` (where icon packs such as Solar put theirs)
+  and KOReader's own, as the reader panel's buttons already could.
+
 ## 1.5.2
 
 - **Starts quicker.** Reading Log keeps its parts compiled in KOReader's

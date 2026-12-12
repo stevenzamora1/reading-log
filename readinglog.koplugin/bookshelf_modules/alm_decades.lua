@@ -7,4 +7,5 @@ if not A then
     A = assert(loadfile(dir .. "/../readinglog/init.lua"))("bookshelf")
     package.loaded["almanac_kit"] = A
 end
-return A.module("decades")
+-- with Duplicate modules: Decades 2, 3 and 4 too
+return A.dupModules("decades")

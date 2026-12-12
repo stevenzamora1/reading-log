@@ -75,8 +75,16 @@ local function radioItem(title, options_fn, get, set, after, shown)
             local items = {}
             for _, o in ipairs(list()) do
                 local value, label = o[1], tostring(o[2])
+                -- a font's name in that font (its file, as the third field)
+                local font_file = type(o[3]) == "string" and o[3] or nil
                 items[#items + 1] = {
                     text = label,
+                    font_func = font_file and function(size)
+                        local ok, Font = pcall(require, "ui/font")
+                        if not ok then return nil end
+                        local ok2, face = pcall(Font.getFace, Font, font_file, size)
+                        return ok2 and face or nil
+                    end or nil,
                     radio = true,
                     keep_menu_open = true,
                     checked_func = function()
@@ -437,11 +445,13 @@ function S.lookMenu(mctx)
                         return { { "auto", T("Automatic") }, { "color", T("Colour") }, { "bw", T("Black and white") } }
                     end, A.screenMode,
                     function(v) A.set("screen_mode", v ~= "auto" and v or nil) end, after),
+                -- night mode: the cards keep their colours, or turn over too
+                radioItem(T("In night mode"), A.nightOptions, A.nightNow, A.setNight, after),
             }
             -- the cards' font: the style's serif, your UI font, or any font
             items[#items + 1] = radioItem(T("Font"), A.fontOptions, A.fontNow, A.setFont, after)
             -- a style with its own page colour: it, or the home screen's
-            if A.theme().page and A.THEMES[A.themeId()].own then
+            if A.theme().page and A.THEMES[A.dayThemeId()].own then
                 items[#items + 1] = radioItem(T("Behind the Dashboard's cards"),
                     function() return { { "style", T("The style's colour") }, { "home", T("Your home screen's") } } end,
                     function() return A.get("style_page", "style") end,
@@ -449,7 +459,7 @@ function S.lookMenu(mctx)
             end
             -- (only with a style that leaves the choice: the others always
             -- frame their cards)
-            if not A.THEMES[A.themeId()].own then
+            if not A.THEMES[A.dayThemeId()].own then
                 items[#items + 1] = radioItem(T("Cards on their own"),
                     function() return { { "native", T("Plain, like your home screen") }, { "framed", T("Framed, in the colours") } } end,
                     function() return A.standaloneNative() and "native" or "framed" end,

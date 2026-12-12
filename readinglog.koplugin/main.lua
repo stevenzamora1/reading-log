@@ -306,6 +306,100 @@ local function installPanelHook()
     end
 end
 
+-- ─── Bookshelf's progress bars in your style ─────────────────────────────────
+-- Bookshelf draws the %bar of its home-screen lines with one painter,
+-- lib/bookshelf_bar_paint. Reading Log puts itself in front of it (once, when
+-- Bookshelf first loads it): with "Bookshelf progress bars" on, or a line's
+-- bar style set to "Reading Log", the bar is drawn in the style the cards use
+-- (readinglog/bars.lua). With it off, every bar goes straight to Bookshelf,
+-- and the only cost is reading one setting.
+local BAR_PAINTER = "lib/bookshelf_bar_paint"
+local BAR_STYLE = "Reading Log"
+
+local function barsOn()
+    local St = store()
+    if not St then return false end
+    local ok, v = pcall(St.get, "bs_bars")
+    return ok and v == true
+end
+
+local function hookBarPainter(P)
+    if type(P) ~= "table" or P.__readinglog_bars or type(P.paintProgressBar) ~= "function" then return end
+    P.__readinglog_bars = true
+    if type(P.BAR_STYLES) == "table" then table.insert(P.BAR_STYLES, BAR_STYLE) end
+    local orig = P.paintProgressBar
+    P.paintProgressBar = function(bb, x, y, w, h, fraction, ticks, style, orientation, reverse, colors, markers)
+        local ours = style == BAR_STYLE
+        if (ours or barsOn()) and orientation ~= "vertical" and not reverse then
+            local A = package.loaded["readinglog_kit"] or package.loaded["almanac_kit"] or kit()
+            local Bars = A and A.bars and A.bars()
+            if Bars then
+                local ok, done = pcall(Bars.paint, bb, x, y, w, h, fraction)
+                if ok and done then return end
+                if not ok then logger.warn("[readinglog] Bookshelf bar:", done) end
+            end
+        end
+        -- a line set to "Reading Log" that we couldn't draw: Bookshelf's rounded one
+        if ours then style = "rounded" end
+        return orig(bb, x, y, w, h, fraction, ticks, style, orientation, reverse, colors, markers)
+    end
+end
+
+-- Over a wallpaper (or the dark page), Bookshelf draws the home line's bar
+-- through a stencil: painted in grey, then laid down in ONE ink colour,
+-- because its own bar's white track can't sit on a picture. That turned our
+-- hearts, lights and paws into grey shapes on every shelf with a wallpaper
+-- (reported: fine on a plain shelf, black and white on the others). Our bars
+-- draw over what is already there, track and all, so they need no stencil:
+-- a bar we draw is let through as it is.
+local WALLPAPER = "lib/bookshelf_wallpaper"
+
+local function ourBar(w)
+    if type(w) ~= "table" then return false end
+    -- Bookshelf's hero bar widget (lib/bookshelf_hero_bar): a size, a
+    -- fraction and a style, painted by the painter we wrap
+    local bw, bh = rawget(w, "width"), rawget(w, "height")
+    if type(bw) ~= "number" or type(bh) ~= "number" or w.fraction == nil then return false end
+    -- the sizes our painter takes (smaller: Bookshelf's own, which needs it)
+    if bw < 24 or bh < 4 then return false end
+    return w.style == BAR_STYLE or barsOn()
+end
+
+local function hookWallpaper(W)
+    if type(W) ~= "table" or W.__readinglog_bars or type(W.mask) ~= "function" then return end
+    W.__readinglog_bars = true
+    local orig = W.mask
+    W.mask = function(active, inner, ...)
+        if active then
+            local ok, mine = pcall(ourBar, inner)
+            if ok and mine then return inner end
+        end
+        return orig(active, inner, ...)
+    end
+end
+
+local HOOKS = { [BAR_PAINTER] = hookBarPainter, [WALLPAPER] = hookWallpaper }
+
+-- Bookshelf loads its painter (and its wallpaper code) the first time it
+-- needs them: catch those requires (or take them if loaded already).
+local function installBarHook()
+    for name, hook in pairs(HOOKS) do
+        if package.loaded[name] then pcall(hook, package.loaded[name]) end
+    end
+    if _G.__readinglog_bar_require then return end
+    local orig_require = require
+    _G.__readinglog_bar_require = true
+    _G.require = function(name, ...)
+        local m = orig_require(name, ...)
+        local hook = HOOKS[name]
+        if hook and type(m) == "table" and not m.__readinglog_bars then
+            local ok, err = pcall(hook, m)
+            if not ok then logger.warn("[readinglog] Bookshelf bars:", err) end
+        end
+        return m
+    end
+end
+
 -- Tools > Reading Log > Reader panel
 local function panelMenu()
     local RP, A = panelCode()
@@ -616,6 +710,7 @@ function ReadingLog:init()
         self.ui.menu:registerToMainMenu(self)
     end
     installPanelHook()
+    installBarHook()
     -- ZenOS loads after Reading Log and says when it is ready (onZenOSReady);
     -- this catches one that was already there
     if zenThere() then registerZen() end
@@ -751,6 +846,16 @@ function ReadingLog:addToMainMenu(menu_items)
                     help_text = _("KOReader's reading statistics can have the same book twice, when its file changed (Calibre rewrote its metadata, a new download, a converted copy, statistics from another reader). With this on, a book with the same title and author counts once, so it isn't finished twice. Turn it off if you have different books with the same title and author."),
                 },
                 {
+                    text = _("Streak grace"),
+                    sub_item_table = {
+                        radio("streak_grace", 0, _("Off"), 0),
+                        radio("streak_grace", 1, _("1 day"), 0),
+                        radio("streak_grace", 2, _("2 days"), 0),
+                        radio("streak_grace", 3, _("3 days"), 0),
+                    },
+                    help_text = _("How many days in a row you can go without reading before your streak breaks. Off: one whole day without reading breaks it. 1 day: you can skip a day and keep it. A streak counts the days you read; days skipped within the grace don't add to it. Used by every streak: the streak cards, the reader panel and the Year in review."),
+                },
+                {
                     text = _("Week starts on"),
                     sub_item_table = {
                         radio("week_start", 0, _("Follow KOReader"), 0),
@@ -759,12 +864,12 @@ function ReadingLog:addToMainMenu(menu_items)
                     },
                 },
                 {
-                    text = _("Change a book's dates") .. "\xE2\x80\xA6",
-                    help_text = _("When you started a book and when you finished it, for when the reading statistics or your home screen have them wrong. Every card uses the dates you set here."),
+                    text = _("Your books") .. "\xE2\x80\xA6",
+                    help_text = _("Every book you've read (deleted ones too) and the books you add by hand: A to Z or most recent first, all years or one. A book's page sets when you started and finished it, hides it from your stats or from the Year in review, or deletes its statistics. Add a book read on paper or another reader to count it too."),
                     keep_menu_open = true,
                     callback = function()
                         local A = anyKit()
-                        if A and A.S and A.S.pickBookForDates then A.S.pickBookForDates(nil) end
+                        if A and A.S and A.S.yourBooks then A.S.yourBooks(nil) end
                     end,
                 },
             }
@@ -773,6 +878,63 @@ function ReadingLog:addToMainMenu(menu_items)
     items[#items + 1] = {
         text = _("Reader panel"),
         sub_item_table_func = panelMenu,
+    }
+    items[#items + 1] = {
+        text = _("Bookshelf progress bars in my style"),
+        help_text = _("Draws Bookshelf's progress bars (the %bar in its home-screen lines) in the style of your Reading Log cards: hearts for Cute, segments for Cyber, a brass rule for Dark Academia, paw prints for Dachshund and so on, in your accent colours. Raise the bar's height in Bookshelf's line editor (around 200%) so the pictures have room. A single line can also use it: set its bar style to \"Reading Log\"."),
+        checked_func = barsOn,
+        callback = function()
+            local St = store()
+            if St then
+                pcall(St.set, "bs_bars", (not barsOn()) or nil)
+            end
+            -- redraw Bookshelf's home with the new bars
+            local ok, UIManager = pcall(require, "ui/uimanager")
+            if ok then UIManager:setDirty(nil, "ui") end
+        end,
+    }
+    -- More than one of a card, each with its own settings (two book clubs,
+    -- each with its collection and picks). Same list as readinglog/dupes.lua.
+    local DUPES = {
+        { base = "quote", max = 4, default = 4, label = _("Quote of the day") },
+        { base = "bookclub", max = 4, default = 1, label = _("Book club") },
+        { base = "decades", max = 4, default = 1, label = _("Decades") },
+    }
+    local function dupCount(d)
+        local St = store()
+        local v = St and tonumber(select(2, pcall(St.get, "dup_" .. d.base)))
+        return math.max(1, math.min(d.max, math.floor(v or d.default)))
+    end
+    items[#items + 1] = {
+        text = _("Duplicate modules"),
+        help_text = _("Have more than one of a card, each with settings of its own: two Book club cards, each with its own collection and book of the month, or Decades for two collections. The copies are offered in the card lists of the Dashboard, Simple UI and Bookshelf. KOReader needs a restart for the lists to change."),
+        sub_item_table_func = function()
+            local sub = {}
+            for _i, d in ipairs(DUPES) do
+                local counts = {}
+                for n = 1, d.max do
+                    counts[#counts + 1] = {
+                        text = tostring(n),
+                        radio = true,
+                        checked_func = function() return dupCount(d) == n end,
+                        callback = function()
+                            if dupCount(d) == n then return end
+                            local St = store()
+                            if St then pcall(St.set, "dup_" .. d.base, n ~= d.default and n or nil) end
+                            local ok, UIManager = pcall(require, "ui/uimanager")
+                            if ok then
+                                UIManager:askForRestart(_("KOReader needs a restart for the card lists to show the change."))
+                            end
+                        end,
+                    }
+                end
+                sub[#sub + 1] = {
+                    text_func = function() return d.label .. ": " .. dupCount(d) end,
+                    sub_item_table = counts,
+                }
+            end
+            return sub
+        end,
         separator = true,
     }
 

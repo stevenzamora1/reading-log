@@ -26,6 +26,29 @@ A.state = A.state or {}
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local round = A.round
 
+--- A card's height for its width (its shape): what it was designed at, or
+--- what it asks for itself (`shape`, for a card whose settings change it,
+--- such as the Book club's year).
+function A.cardRatio(name, w)
+    local def = P[name]
+    if not def then return 0.5 end
+    if def.shape then
+        local ok, r, rn = pcall(def.shape, name)
+        if ok and r then return (w < 760 and rn) or r end
+    end
+    return (w < 760 and def.ratio_narrow) or def.ratio or 0.5
+end
+
+--- A card's share of a Dashboard page (its row's height).
+function A.cardWeight(name)
+    local def = P[name]
+    if def and def.weight then
+        local ok, v = pcall(def.weight, name)
+        if ok and v then return v end
+    end
+    return A.DASH_WEIGHT and A.DASH_WEIGHT[name] or 0.25
+end
+
 -- Smallest text worth drawing: about 1.2 mm on the screen in hand.
 local function minFont()
     return max(9, floor(A.screen():scaleBySize(13) / 2))
@@ -3337,13 +3360,14 @@ function P.decades.build(env)
     y = y + t_line.h + px(10)
     local plot_bottom = h - px(14) - (foot_h > 0 and (foot_h + px(18)) or 0)
     decadePlot(env, c, pad, y, main_w, plot_bottom - y, rows, median, px, fpx)
-    if not env.sample then A.state.decades_files = files end
+    if not env.sample then A.state[(env.name or "decades") .. "_files"] = files end
     return c
 end
 
 function P.decades.tap(env, region)
     local which = region and region:match("^book:(%a+)$")
-    local fp = which and A.state.decades_files and A.state.decades_files[which]
+    local kept = A.state[(env.name or "decades") .. "_files"]
+    local fp = which and kept and kept[which]
     if fp then D.showDetails(env.ctx, fp) end
 end
 
@@ -3537,10 +3561,30 @@ function P.bookclub.state(env)
             if b.started and not b.finished then picks[#picks + 1] = b end
         end
     end
-    return { coll = coll, books = books, total = #books, done = done, picks = picks, auto = auto }
+    -- the tally: the books chosen for this year's months (a club's list
+    -- with next year's books in it already counts this year's); the whole
+    -- collection while none are chosen for this year
+    local total = #books
+    local year_pre = os.date("%Y") .. "-"
+    local in_year, yn, yd = {}, 0, 0
+    for key, list in pairs(type(all) == "table" and all or {}) do
+        if type(key) == "string" and key:sub(1, 5) == year_pre and type(list) == "table" then
+            for _, fp in ipairs(list) do
+                local b = by_fp[fp]
+                if b and not in_year[fp] then
+                    in_year[fp] = true
+                    yn = yn + 1
+                    if b.finished then yd = yd + 1 end
+                end
+            end
+        end
+    end
+    if yn > 0 then total, done = yn, yd end
+    return { coll = coll, books = books, total = total, done = done, picks = picks, auto = auto, year_only = yn > 0 }
 end
 
 function P.bookclub.build(env)
+    if env.cfg("view", "month") == "year" then return P.bookclub.buildYear(env) end
     local w, h, tone = env.w, env.h, env.tone
     local s = h / 300
     if w < 760 * s then s = w / 760 end
@@ -3561,7 +3605,7 @@ function P.bookclub.build(env)
     end
     local pad = px(36)
     local month = A.date("%B")
-    local title = env.cfg("title", T("Book club"))
+    local title = env.cfg("title", (env.name and A.panels[env.name] and A.panels[env.name].title) or T("Book club"))
     if title == "" then title = T("Book club") end
 
     -- header: "BOOK CLUB · OCTOBER", and how long the month has left
@@ -3575,8 +3619,10 @@ function P.bookclub.build(env)
 
     -- along the bottom: one segment per book in the collection, filled for
     -- each one finished, with the count beside it
-    local CY = cyLook("bookclub_look", "stream")
-    local AC = not CY and acLook("bookclub_look", "ledger")
+    -- (each copy, Book club 2 and on, with its own look)
+    local look_key = (env.name or "bookclub") .. "_look"
+    local CY = cyLook(look_key, "stream")
+    local AC = not CY and acLook(look_key, "ledger")
     local t_count = c:text(st.done .. T(" of ") .. st.total .. T(" read"), fpx(22), { bold = true, color = tone.fg })
     local bar_h = max(5, px(16))
     local bar_y = h - px(24) - bar_h
@@ -3707,15 +3753,328 @@ function P.bookclub.build(env)
             c:region("pick:" .. i, x, top, col_w, area_h, px(4))
         end
     end
-    if not env.sample then A.state.bookclub_files = files end
+    if not env.sample then A.state[(env.name or "bookclub") .. "_files"] = files end
     return c
 end
 
 function P.bookclub.tap(env, region)
+    if env.cfg("view", "month") == "year" then return P.bookclub.tapYear(env, region) end
     local i = region and tonumber(region:match("^pick:(%d+)$"))
-    local fp = i and A.state.bookclub_files and A.state.bookclub_files[i]
+    local kept = A.state[(env.name or "bookclub") .. "_files"]
+    local fp = i and kept and kept[i]
     if fp then D.openBook(env.ctx, fp) end
 end
+function P.bookclub.keep(region) return region == "prev" or region == "next" end
+
+-- ─── the Book club's year: every month's picks on one card ──────────────────
+-- (in a function of its own: the file is at Lua's 200 locals)
+;(function()
+local CLUB_BACK = 5
+
+local function viewYear(env) return (env.cfg("view", "month") == "year") end
+
+-- taller in its year view, on a Dashboard page as on a home screen
+P.bookclub.shape = function(name)
+    if A.get(name .. "_view", "month") == "year" then return 0.6, 0.95 end
+end
+P.bookclub.weight = function(name)
+    if A.get(name .. "_view", "month") == "year" then return 0.5 end
+end
+
+local function isPlan(env) return env.name == "tbr_year" end
+
+local function clubYear(env)
+    local start = (isPlan(env) and env.cfg("start", "this") == "next") and 1 or 0
+    local off = A.clamp(floor(tonumber(A.state[(env.name or "bookclub") .. "_yoff"]) or start), -CLUB_BACK,
+        A.clubAhead and A.clubAhead(env) or 0)
+    local now = tonumber(os.date("%Y"))
+    return now + off, off == 0
+end
+
+-- Each month of year y: { picks = { {fp, title, finished, pct} }, auto }
+-- How many years ahead the whole year can go: next year, and further when
+-- books are chosen for a later year already.
+local function clubAhead(env)
+    local now_y = tonumber(os.date("%Y"))
+    local ahead = 1
+    local all = env.cfg("picks", nil)
+    for key, list in pairs(type(all) == "table" and all or {}) do
+        local ky = tonumber(tostring(key):match("^(%d%d%d%d)%-"))
+        if ky and type(list) == "table" and #list > 0 and ky - now_y > ahead then ahead = ky - now_y end
+    end
+    return math.min(ahead, 10)
+end
+A.clubAhead = clubAhead
+
+local function yearPicks(env, y)
+    local all = env.cfg("picks", nil)
+    if type(all) ~= "table" then all = {} end
+    local t = os.date("*t")
+    local months, total, done = {}, 0, 0
+    local st
+    for m = 1, 12 do
+        local key = string.format("%04d-%02d", y, m)
+        local list = {}
+        local auto = false
+        local chosen = all[key]
+        if type(chosen) == "table" and #chosen > 0 then
+            for _, fp in ipairs(chosen) do
+                local pct, status = D.progress(fp)
+                pct = A.clamp(tonumber(pct) or 0, 0, 1)
+                local info = D.info(fp)
+                list[#list + 1] = { fp = fp, title = info and info.title or "?", finished = status == "finished",
+                    pct = status == "finished" and 1 or pct }
+            end
+        elseif y == t.year and m == t.month and not isPlan(env) then
+            -- this month with nothing ticked: what the month view shows
+            st = st or P.bookclub.state(env)
+            if st and st.auto then
+                for _, b in ipairs(st.picks) do
+                    list[#list + 1] = { fp = b.fp, title = b.title, finished = b.finished, pct = b.pct }
+                end
+                auto = #list > 0
+            end
+        end
+        for _, b in ipairs(list) do
+            total = total + 1
+            if b.finished then done = done + 1 end
+        end
+        months[m] = { picks = list, auto = auto }
+    end
+    return months, total, done
+end
+
+local SAMPLE_TITLES = { { "Rebecca", true }, { "Piranesi", true }, { "Circe", true }, { "Beloved", true },
+    { "Dracula", true }, { "Kindred", true }, { "The Hobbit", true }, { "Emma", false }, { "Dune", true },
+    { "Mexican Gothic", true }, { "Frankenstein", false }, { "Jane Eyre", false } }
+
+function P.bookclub.buildYear(env)
+    local w, h, tone = env.w, env.h, env.tone
+    local s = min(w / 1000, h / 600)
+    if w / h < 1.25 then s = min(w / 700, h / 760) end
+    local px, fpx = A.panelScaler(s, env.ts)
+    local c = A.panelCard(env, s)
+    local y, current = clubYear(env)
+    local months, total, done
+    local coll = not env.sample and (isPlan(env) and P.tbr.collection(env) or P.bookclub.collection(env)) or "bookclub"
+    if env.sample then
+        y, current = tonumber(os.date("%Y")), true
+        months, total, done = {}, 0, 0
+        local now_m = tonumber(os.date("%m"))
+        for m = 1, 12 do
+            local list = {}
+            if m <= now_m then
+                local t = SAMPLE_TITLES[m]
+                list[1] = { title = t[1], finished = t[2] and m < now_m, pct = (m == now_m) and 0.46 or (t[2] and 1 or 0.3) }
+                if m % 4 == 0 and m < now_m then list[2] = { title = SAMPLE_TITLES[13 - m][1], finished = true, pct = 1 } end
+            end
+            for _, b in ipairs(list) do total = total + 1; if b.finished then done = done + 1 end end
+            months[m] = { picks = list }
+        end
+    elseif not coll and isPlan(env) then
+        return A.panelEmpty(env, c, s, T("TBR year"), T("No collection yet"),
+            T("Make a collection of the books you want to read, then choose it in Module settings."))
+    elseif not coll then
+        return A.panelEmpty(env, c, s, T("Book club"), T("No book club collection yet"),
+            T("Make a collection called \xE2\x80\x9Cbookclub ") .. os.date("%Y") .. T("\xE2\x80\x9D and add your books to it."))
+    else
+        months, total, done = yearPicks(env, y)
+    end
+    local pad = px(22)
+    local title = env.cfg("title", (env.name and A.panels[env.name] and A.panels[env.name].title) or T("Book club"))
+    if title == "" then title = T("Book club") end
+    local sq = tone.square
+
+    -- header: "BOOK CLUB · 2026", the year's tally, the arrows
+    local bsz = px(44)
+    local hy = px(16)
+    local function arrow(x, glyph, on, id)
+        local col = on and tone.fg or tone.track
+        c:frame(x, hy, bsz, bsz, sq and 0 or bsz / 2, max(2, px(3)), col, tone.bg)
+        local t = c:text(glyph, fpx(24), { bold = true, color = col })
+        c:put(t, x + bsz / 2, hy + bsz / 2, "c", "mid")
+        if on then c:region(id, x, hy, bsz, bsz, px(8)) end
+    end
+    local now_y = tonumber(os.date("%Y"))
+    arrow(w - pad - bsz, "\xE2\x80\xBA", y < now_y + clubAhead(env), "next")
+    arrow(w - pad - 2 * bsz - px(12), "\xE2\x80\xB9", y > now_y - CLUB_BACK, "prev")
+    local t_count = c:text(A.tr(T("%1 of %2 read"), done, total), fpx(22), { bold = true, color = tone.fg })
+    local count_x = w - pad - 2 * bsz - px(12) - px(20)
+    local t_head = c:text(title .. "  \xC2\xB7  " .. y, fpx(22), { bold = true, caps = true, color = tone.accent,
+        max_w = count_x - t_count.w - px(20) - pad })
+    c:put(t_head, pad, hy + bsz / 2, "l", "mid")
+    if total > 0 then c:put(t_count, count_x, hy + bsz / 2, "r", "mid") end
+    local top = hy + bsz + px(12)
+    local bottom = h - px(16)
+
+    -- the months as a grid: as many across (6, 4, 3 or 2) as gives the
+    -- biggest covers for this card's shape and the busiest month's books
+    local gx, gy = px(10), px(10)
+    local lane = c:text("JAN", fpx(17), { bold = true }).h + px(9)
+    local busiest = 1
+    for m = 1, 12 do busiest = max(busiest, #(months[m] and months[m].picks or {})) end
+    busiest = min(busiest, 2)
+    local cols, rows, cw, ch
+    local best = -1
+    for _, try in ipairs{ 6, 4, 3, 2 } do
+        local r = 12 / try
+        local tw = (w - 2 * pad - (try - 1) * gx) / try
+        local th = (bottom - top - (r - 1) * gy) / r
+        local bh = th - lane - px(12)
+        local bw = min(bh * 2 / 3, (tw - px(12) - (busiest - 1) * px(5)) / busiest)
+        if bw > best then best, cols, rows, cw, ch = bw, try, r, tw, th end
+    end
+    local t = os.date("*t")
+    local files = {}
+    for m = 1, 12 do
+        local ci, ri = (m - 1) % cols, floor((m - 1) / cols)
+        local x = pad + round(ci * (cw + gx))
+        local yy = top + round(ri * (ch + gy))
+        local mo = months[m]
+        local this = current and m == t.month
+        local past = y < now_y or (current and m < t.month)
+        -- the cell: a soft panel, this month's framed in the accent
+        if this then
+            c:frame(x, yy, floor(cw), floor(ch), sq and 0 or px(14), max(2, px(3)), tone.accent, tone.soft or tone.track)
+        else
+            c:rrect(x, yy, floor(cw), floor(ch), sq and 0 or px(14), tone.soft or tone.track, tone.bg)
+        end
+        local t_m = c:text(shortMonth(m), fpx(17), { bold = true, caps = true,
+            color = this and tone.accent or ((past or #mo.picks > 0) and tone.fg or tone.muted) })
+        c:put(t_m, x + px(10), yy + px(5))
+        -- read this month: a tick beside the name when every pick is done
+        local all_done = #mo.picks > 0
+        for _, b in ipairs(mo.picks) do if not b.finished then all_done = false end end
+        if all_done then
+            local t_ok = c:text("\xE2\x9C\x93", fpx(17), { bold = true, color = tone.accent })
+            c:put(t_ok, x + cw - px(10), yy + px(5), "r")
+        end
+        -- the covers, side by side, overlapping when there are several
+        local area_y = yy + px(5) + t_m.h + px(4)
+        local area_h = yy + ch - px(4) - area_y
+        local n = #mo.picks
+        if n == 0 then
+            -- an empty slot: a book-shaped outline, a dash for a month gone by
+            local sh = max(px(20), area_h - px(4))
+            local sw = min(round(sh * 2 / 3), floor(cw - px(24)))
+            sh = round(sw * 1.5)
+            if sh > area_h then sh = area_h; sw = round(sh * 2 / 3) end
+            local sx = x + floor((cw - sw) / 2)
+            if past then
+                local t_d = c:text("\xE2\x80\x94", fpx(24), { bold = true, color = tone.track })
+                c:put(t_d, x + cw / 2, area_y + area_h / 2, "c", "mid")
+            else
+                c:frame(sx, area_y + floor((area_h - sh) / 2), sw, sh, sq and 0 or px(6), max(1, px(2)), tone.track, tone.soft or tone.bg)
+            end
+        else
+            local bh = area_h - max(4, px(8))
+            local bw = round(bh * 2 / 3)
+            local maxw = cw - px(12)
+            local step = bw + px(5)
+            if n > 1 and bw + (n - 1) * step > maxw then
+                -- side by side and a little smaller, if that keeps them
+                -- nearly full size; otherwise full size, overlapping
+                local fit = floor((maxw - (n - 1) * px(5)) / n)
+                if fit >= bw * 0.7 then
+                    bw = fit; bh = round(bw * 1.5); step = bw + px(5)
+                else
+                    step = max(floor(bw * 0.3), floor((maxw - bw) / (n - 1)))
+                end
+            end
+            if bw > maxw then bw = floor(maxw); bh = round(bw * 1.5) end
+            local span = bw + (n - 1) * step
+            local sx = x + floor((cw - span) / 2)
+            local top_y = area_y + floor((area_h - max(4, px(8)) - bh) / 2)
+            for i, b in ipairs(mo.picks) do
+                local bx = sx + (i - 1) * step
+                local by = top_y
+                c:cover(b.fp, bx, by, bw, bh, { title = b.title, edge = tone.muted })
+                -- progress under the cover: full and in the accent when read
+                local lh = max(3, px(6))
+                local ly = by + bh + max(1, px(3))
+                if b.finished then
+                    c:rect(bx, ly, bw, lh, tone.accent)
+                    -- a ticked badge on the cover's corner
+                    local r = max(px(11), floor(bw * 0.16))
+                    local cx, cy = bx + bw - r + floor(r * 0.25), by + bh - r + floor(r * 0.25)
+                    c:disc(cx, cy, r, tone.accent, tone.bg)
+                    local t_ck = c:text("\xE2\x9C\x93", max(minFont and A.minFont() or 9, floor(r * 1.25)), { bold = true, color = tone.btn_fg or tone.bg })
+                    c:put(t_ck, cx, cy, "c", "mid")
+                elseif (b.pct or 0) > 0 then
+                    c:rect(bx, ly, bw, lh, tone.track)
+                    c:rect(bx, ly, max(lh, round(bw * b.pct)), lh, tone.fg)
+                end
+            end
+        end
+        c:region("month:" .. m, x, yy, floor(cw), floor(ch))
+    end
+    if not env.sample then A.state[(env.name or "bookclub") .. "_year"] = { y = y, months = months } end
+    return c
+end
+
+-- A month of the year view tapped: its books (to open), and choosing them
+function P.bookclub.tapYear(env, region)
+    local name = env.name or "bookclub"
+    if region == "prev" or region == "next" then
+        local key = name .. "_yoff"
+        local off = (clubYear(env) - tonumber(os.date("%Y"))) + (region == "prev" and -1 or 1)
+        A.state[key] = A.clamp(off, -CLUB_BACK, A.clubAhead(env))
+        A.epoch = (A.epoch or 0) + 1
+        return
+    end
+    local m = region and tonumber(region:match("^month:(%d+)$"))
+    local kept = A.state[name .. "_year"]
+    if not (m and kept) then return end
+    local t = os.date("*t")
+    local offset = (kept.y - t.year) * 12 + (m - t.month)
+    local picks = kept.months[m] and kept.months[m].picks or {}
+    local when = os.time{ year = kept.y, month = m, day = 15, hour = 12 }
+    local S = A.S
+    if #picks == 0 then return A.clubPicks(env.ctx, env, function() end, offset) end
+    S.open(env.ctx, A.date("%B", when) .. " " .. kept.y, function(api)
+        local rows = {}
+        for _, b in ipairs(picks) do
+            local state = b.finished and ("  \xC2\xB7  " .. T("Finished"))
+                or ((b.pct or 0) > 0 and string.format("  \xC2\xB7  %d%%", floor(b.pct * 100 + 0.5)) or "")
+            rows[#rows + 1] = { { text = (b.title or "?") .. state, callback = function()
+                api.close()
+                if b.fp then D.openBook(env.ctx, b.fp) end
+            end } }
+        end
+        rows[#rows + 1] = { { text = T("Choose this month's books") .. "\xE2\x80\xA6", callback = function()
+            api.close()
+            A.clubPicks(env.ctx, env, function() end, offset)
+        end } }
+        return rows
+    end)
+end
+
+-- ─── TBR year: the books you mean to read, laid out month by month ─────────
+-- The Book club's year grid, with its own collection and its own months.
+P.tbr_year = {
+    does = T("shows a month's books, or lets you choose them"),
+    title = T("TBR year"), tone = "paper", ratio = 0.6, ratio_narrow = 0.95,
+    summary = T("The books you want to read, laid out month by month, this year and next. Works offline."),
+}
+P.tbr_year.weight = function() return 0.5 end
+-- the collection's books, to choose from: not yet read first
+P.tbr_year.books = function(env)
+    local coll = P.tbr.collection(env)
+    local out, read = {}, {}
+    for _, fp in ipairs(coll and D.collection(coll) or {}) do
+        local pct, status = D.progress(fp)
+        local info = D.info(fp)
+        local b = { fp = fp, title = info and info.title or "?", finished = status == "finished",
+            pct = A.clamp(tonumber(pct) or 0, 0, 1) }
+        if b.finished then read[#read + 1] = b else out[#out + 1] = b end
+    end
+    for _, b in ipairs(read) do out[#out + 1] = b end
+    return out, coll
+end
+P.tbr_year.build = function(env) return P.bookclub.buildYear(env) end
+P.tbr_year.tap = function(env, region) return P.bookclub.tapYear(env, region) end
+P.tbr_year.keep = function(region) return region == "prev" or region == "next" end
+end)()
 
 -- ════════════════════════════════════════════════════════════════════════════
 -- Week rings: a pair of rings for each day of the week, and daily averages
@@ -9113,7 +9472,2481 @@ function P.mini.tap(env, region)
     if kind == "week" or kind == "challenge" or kind == "compare" then return D.dispatch("stats_calendar_view") end
 end
 
+-- ════════════════════════════════════════════════════════════════════════════
+-- Year in review: a whole page about one year, like a year-end recap
+-- ════════════════════════════════════════════════════════════════════════════
+
+P.recap = {
+    does = T("steps through the years, or opens a book"),
+    title = T("Year in review"), tone = "ink", ratio = 1.3, ratio_narrow = 1.75,
+    summary = T("Your year, page by page: books, hours and pages, every cover, your best months and days, then the genres, authors, series and books your time went to, and when you read. The arrows at the top go back to earlier years."),
+}
+
+-- (in a function of its own: the file is at Lua's 200 locals)
+;(function()
+local RECAP_BACK = 10
+
+-- The year shown: this one, or one the arrows stepped back to. In the first
+-- two weeks of January, last year: the new one has barely begun.
+local function recapYear(env)
+    local key = (env.name or "recap") .. "_yoff"
+    local off = A.clamp(floor(tonumber(A.state[key]) or 0), -RECAP_BACK, 0)
+    local t = os.date("*t")
+    local base = t.year
+    if t.month == 1 and t.day <= 14 then base = base - 1 end
+    return base + off, off == 0 and base == t.year, base
+end
+
+local SAMPLE_RECAP
+local function sampleRecap()
+    if SAMPLE_RECAP then return SAMPLE_RECAP end
+    local y = tonumber(os.date("%Y"))
+    local secs = { 21600, 18000, 9000, 25200, 30600, 52200, 77400, 64800, 61200, 23400, 41400, 12600 }
+    local months = {}
+    for m = 1, 12 do months[m] = { secs = secs[m], pages = floor(secs[m] / 75), books = ({ 2, 2, 1, 3, 3, 4, 6, 5, 4, 2, 3, 1 })[m] } end
+    local titles = { "Piranesi", "The Hobbit", "Beloved", "Dune", "Circe", "Rebecca", "Emma", "Middlemarch",
+        "The Secret History", "Frankenstein", "Jane Eyre", "Dracula", "Persuasion", "Kindred", "Station Eleven" }
+    local fin = {}
+    for i, t in ipairs(titles) do fin[i] = { title = t, author = "", month = (i % 12) + 1, day = 3, year = y } end
+    SAMPLE_RECAP = {
+        year = y, books = 36, secs = 437400, pages = 5832, days_read = 241, months = months, months_gone = 12,
+        top_month = 7, low_month = 3, streak = 23, streak_end = y .. "-08-14",
+        best_day = { ymd = y .. "-07-19", secs = 15720, pages = 212 },
+        sitting = { start = os.time{ year = y, month = 7, day = 19, hour = 14 }, secs = 11100 },
+        top_hour = 22, top_weekday = 1, highlights = 142,
+        top_author = { name = "Ursula K. Le Guin", books = 4 },
+        most_read = { title = "Middlemarch", secs = 68400 },
+        quickest = { item = { title = "The Hobbit" }, days = 2 },
+        slowest = { item = { title = "Middlemarch" }, days = 97 },
+        first_book = fin[1], last_book = fin[15], finished = fin,
+        quote = { text = T("The rooms go on further than anyone has walked, and every one of them is patient."), title = "Piranesi" },
+    }
+    local R = SAMPLE_RECAP
+    -- when: evenings and nights, weekends most; a day-by-day year
+    R.hours = {}
+    local shape = { [0] = 5, 2, 1, 0, 0, 0, 1, 3, 4, 2, 1, 2, 4, 5, 3, 3, 4, 6, 9, 12, 15, 18, 21, 14 }
+    for hr = 0, 23 do R.hours[hr] = shape[hr] * 1500 end
+    R.days = {}
+    local seed = 7
+    for d = 0, 364 do
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        local t = os.date("*t", os.time{ year = y, month = 1, day = 1, hour = 12 } + d * 86400)
+        if t.year == y and seed % 100 < 66 then
+            R.days[string.format("%04d-%02d-%02d", t.year, t.month, t.day)] = { secs = 600 + seed % 7200 * ((t.wday == 1 or t.wday == 7) and 2 or 1), pages = 30 }
+        end
+    end
+    local function b(title, author, secs, pages, series, n)
+        return { title = title, author = author, secs = secs, pages = pages, series = series, num = n,
+            first = os.time{ year = y, month = 3, day = 1 }, last = os.time{ year = y, month = 4, day = 10 } }
+    end
+    local fl = { b("The Blade Itself", "Joe Abercrombie", 47300, 515, "The First Law", 1),
+        b("Before They Are Hanged", "Joe Abercrombie", 43100, 441, "The First Law", 2),
+        b("Last Argument of Kings", "Joe Abercrombie", 52800, 536, "The First Law", 3) }
+    R.more = {
+        genres = { { name = "Fantasy", secs = 172000 }, { name = "Science Fiction", secs = 98000 },
+            { name = "Classics", secs = 61000 }, { name = "Mystery", secs = 30000 }, { name = "Horror", secs = 14000 } },
+        rising = { name = "Science Fiction" },
+        authors = { { name = "Joe Abercrombie", secs = 143200, books = 3 }, { name = "Ursula K. Le Guin", secs = 61000, books = 4 },
+            { name = "Susanna Clarke", secs = 30500, books = 1 }, { name = "Octavia E. Butler", secs = 27000, books = 2 },
+            { name = "George Eliot", secs = 68400 * 0.3, books = 1 } },
+        series = { { name = "The First Law", secs = 143200, books = 3, list = fl, first = os.time{ year = y, month = 3, day = 1 }, last = os.time{ year = y, month = 4, day = 10 } },
+            { name = "Earthsea", secs = 41000, books = 3, list = {} }, { name = "Dune", secs = 26000, books = 2, list = {} } },
+        books = { fl[3], { title = "Middlemarch", author = "George Eliot", secs = 48400, pages = 880 }, fl[1], fl[2],
+            { title = "Piranesi", author = "Susanna Clarke", secs = 30500, pages = 272 } },
+    }
+    -- pages and genres for the shelf, highlights, sittings, last year
+    local pages_of = { 296, 412, 245, 264, 612, 333, 410, 474, 880, 559, 280, 418, 230, 264, 333 }
+    local genre_of = { "Classics", "Classics", "Fantasy", "Science Fiction", "Science Fiction", "Fantasy", "Classics", "Classics",
+        "Classics", "Mystery", "Horror", "Horror", "Classics", "Science Fiction", "Science Fiction" }
+    for i, it in ipairs(R.finished) do it.pages = pages_of[i]; it.genres = { genre_of[i] } end
+    R.hl_books = { { n = 38, title = "Piranesi" }, { n = 27, title = "Middlemarch" }, { n = 19, title = "Circe" } }
+    for _, b2 in ipairs(R.hl_books) do b2.fp = nil end
+    R.hl_months = { 6, 9, 4, 12, 15, 10, 22, 18, 14, 9, 17, 6 }
+    -- each author's books, for their piles
+    local splits = { { 0.37, 0.33, 0.30 }, { 0.4, 0.25, 0.2, 0.15 }, { 1 }, { 0.6, 0.4 }, { 1 } }
+    for i, a in ipairs(R.more.authors) do
+        a.list = {}
+        for k, f in ipairs(splits[i]) do a.list[k] = { secs = a.secs * f } end
+    end
+    R.sittings = {}
+    for i = 1, 420 do R.sittings[i] = 300 + (i * 7919) % 6000 + ((i % 9 == 0) and 4000 or 0) end
+    R.more.all = {}
+    local pph = { 62, 55, 48, 44, 40, 38, 35, 31, 27, 22 }
+    local titles2 = { "The Hobbit", "Rebecca", "Dracula", "Circe", "Piranesi", "Emma", "Dune", "Beloved", "Middlemarch", "Ulysses" }
+    for i = 1, 10 do R.more.all[i] = { title = titles2[i], secs = 36000, pages = pph[i] * 10 } end
+    R.prev = { year = y - 1, books = 29, secs = 365000, pages = 4870, days_read = 199, streak = 15,
+        finished = {}, days = {}, sittings = {} }
+    for i = 1, 29 do R.prev.finished[i] = { month = (i % 12) + 1, day = 5 } end
+    for d = 0, 364, 2 do
+        local t = os.date("*t", os.time{ year = y - 1, month = 1, day = 1, hour = 12 } + d * 86400)
+        R.prev.days[string.format("%04d-%02d-%02d", t.year, t.month, t.day)] = { secs = 1900, pages = 25 }
+    end
+    for i = 1, 300 do R.prev.sittings[i] = 600 + (i * 4973) % 4000 end
+    return SAMPLE_RECAP
+end
+
+-- "7:00 pm, night owl" style words for the hour read most in
+local function readerKind(hr)
+    if not hr then return nil end
+    if hr >= 5 and hr < 12 then return T("Early bird") end
+    if hr >= 12 and hr < 17 then return T("Afternoon reader") end
+    if hr >= 17 and hr < 21 then return T("Evening reader") end
+    return T("Night owl")
+end
+
+local function hourText(hr)
+    if G_reader_settings and G_reader_settings:isTrue("twelve_hour_clock") then
+        local h12 = hr % 12
+        return (h12 == 0 and 12 or h12) .. (hr < 12 and " am" or " pm")
+    end
+    return string.format("%02d:00", hr)
+end
+
+-- "Jul 19" (and the year when it isn't this one)
+local function dayText(ymd)
+    local y, m, d = tostring(ymd or ""):match("^(%d+)-(%d+)-(%d+)$")
+    if not y then return "" end
+    return A.date("%a %b %d", os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+        :gsub(" 0(%d)$", " %1")
+end
+
+local function spanText(days)
+    if days >= 60 then return A.plural(floor(days / 30 + 0.5), "month", "months") end
+    if days >= 14 then return A.plural(floor(days / 7 + 0.5), "week", "weeks") end
+    return A.plural(days, "day", "days")
+end
+
+-- The standouts, in order of how worth showing they are. Each:
+-- { icon, label, value, sub, region }.
+local function recapFacts(r)
+    local out = {}
+    local function add(icon, label, value, sub, region)
+        if value and value ~= "" then out[#out + 1] = { icon = icon, label = label, value = value, sub = sub, region = region } end
+    end
+    local function monthName(m) return A.date("%B", os.time{ year = r.year, month = m, day = 15, hour = 12 }) end
+    if r.top_month then
+        local mo = r.months[r.top_month]
+        add("\xEF\x82\x91", T("Best month"), monthName(r.top_month),
+            hoursText(mo.secs) .. (mo.books > 0 and ("  \xC2\xB7  " .. A.plural(mo.books, "book", "books")) or ""), "month:" .. r.top_month)
+    end
+    if r.low_month then
+        local mo = r.months[r.low_month]
+        add("\xEF\x89\x94", T("Slowest month"), monthName(r.low_month),
+            hoursText(mo.secs) .. (mo.books > 0 and ("  \xC2\xB7  " .. A.plural(mo.books, "book", "books")) or ""), "month:" .. r.low_month)
+    end
+    if (r.streak or 0) > 1 then
+        add("\xEF\x81\xAD", T("Longest streak"), A.plural(r.streak, "day", "days"),
+            r.streak_end and (T("ended ") .. dayText(r.streak_end)) or nil)
+    end
+    if r.best_day then
+        add("\xEF\x81\xB3", T("Biggest day"), dayText(r.best_day.ymd),
+            hoursText(r.best_day.secs) .. "  \xC2\xB7  " .. A.plural(r.best_day.pages, "page", "pages"))
+    end
+    if r.top_hour then
+        add(r.top_hour >= 7 and r.top_hour < 19 and "\xEF\x86\x85" or "\xEF\x86\x86", T("You read most"),
+            readerKind(r.top_hour), T("around ") .. hourText(r.top_hour))
+    end
+    if r.sitting and (r.sitting.secs or 0) > 0 then
+        add("\xEF\x83\xB4", T("Longest sitting"), hoursText(r.sitting.secs),
+            dayText(os.date("%Y-%m-%d", r.sitting.start)))
+    end
+    if r.top_author then
+        add("\xEF\x80\x87", T("Top author"), r.top_author.name,
+            r.top_author.books and A.plural(r.top_author.books, "book", "books") or hoursText(r.top_author.secs or 0))
+    end
+    if r.most_read and r.most_read.title then
+        add("\xEF\x80\x97", T("Most time with"), r.most_read.title, hoursText(r.most_read.secs or 0))
+    end
+    if r.quickest then
+        add("\xEF\x83\xA7", T("Quickest read"), r.quickest.item.title, spanText(r.quickest.days), "book:quick")
+    end
+    if r.slowest then
+        add("\xEF\x89\x94", T("Slowest read"), r.slowest.item.title, spanText(r.slowest.days), "book:slow")
+    end
+    if r.top_weekday then
+        local name = A.date("%A", os.time{ year = 2024, month = 1, day = 6 + r.top_weekday, hour = 12 })
+        add("\xEF\x81\xB3", T("Favourite day"), name, T("your most reading time"))
+    end
+    if r.first_book then
+        add("\xEF\x80\xAE", T("First book"), r.first_book.title,
+            dayText(string.format("%04d-%02d-%02d", r.year, r.first_book.month, r.first_book.day or 1)), "book:first")
+    end
+    if r.last_book and r.last_book ~= r.first_book then
+        add("\xEF\x84\x9E", T("Latest book"), r.last_book.title,
+            dayText(string.format("%04d-%02d-%02d", r.year, r.last_book.month, r.last_book.day or 1)), "book:last")
+    end
+    if (r.highlights or 0) > 0 then
+        local sub
+        if r.top_highlighted then
+            local info = D.info(r.top_highlighted.fp)
+            sub = info and info.title and (T("most in ") .. info.title) or nil
+        end
+        add("\xEF\x81\x80", T("Highlights"), A.thousands(r.highlights), sub)
+    end
+    return out
+end
+
+
+-- ─── the recap's other pages: where the time went ───────────────────────────
+-- The card turns like a story: the overview, then a page each for the
+-- genres, the authors, the series, the books and when you read, with dots
+-- and arrows at the bottom. A page with nothing to say is left out.
+
+local function recapPages(r)
+    local m = r.more or {}
+    local out = { "overview" }
+    if #(r.finished or {}) > 0 then out[#out + 1] = "covers"; out[#out + 1] = "shelf" end
+    if #(m.genres or {}) > 0 then out[#out + 1] = "genres" end
+    if #(m.authors or {}) > 0 then out[#out + 1] = "people" end
+    if #(m.series or {}) > 0 then out[#out + 1] = "series" end
+    if #(m.books or {}) > 0 then out[#out + 1] = "books" end
+    if (r.highlights or 0) > 0 then out[#out + 1] = "highlights" end
+    local rated = 0
+    for _, b in ipairs(m.all or {}) do
+        if (b.secs or 0) >= 1800 and (b.pages or 0) >= 20 then rated = rated + 1 end
+    end
+    if rated > 0 then out[#out + 1] = "pace" end
+    if r.hours then out[#out + 1] = "rhythm" end
+    if r.days and next(r.days) then out[#out + 1] = "milestones" end
+    if r.prev and ((r.prev.books or 0) > 0 or (r.prev.secs or 0) > 0) then out[#out + 1] = "compare" end
+    return out
+end
+
+-- Colours for things ranked 1, 2, 3, ...: the style's own, then mixes
+local function rankColours(tone)
+    local s3 = tone.series and tone.series[3] or tone.fg
+    return { tone.accent, tone.accent2, s3, A.mix(tone.accent, tone.fg, 0.45), A.mix(tone.accent2, tone.bg, 0.35) }
+end
+
+-- Text that reads on a fill
+local function inkOn(col, tone)
+    if type(col) ~= "table" then return tone.fg end
+    return A.luma(col) < 150 and { 255, 255, 255 } or { 24, 22, 20 }
+end
+
+-- The page's kicker and its headline (wrapped, up to three lines); returns
+-- where the page goes on below them.
+local function headline(c, L, kicker, text, top)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local t_k = c:label(kicker, fpx(20), pad, top, { bold = true, caps = true, color = tone.accent })
+    local t_h = c:textbox(text, fpx(L.narrow and 40 or 46), inner, 3, { bold = true, color = tone.fg })
+    c:put(t_h, pad, top + t_k.h + px(6))
+    return top + t_k.h + px(6) + t_h.h + px(24)
+end
+
+-- A row: a rank in a disc, a name with its figure at the end, and under
+-- them a bar for its share
+local function rankRow(c, L, x, y, w, rh, rank, name, frac, figure, col, sub)
+    local px, fpx, tone = L.px, L.fpx, L.tone
+    local d = min(rh - px(8), px(44))
+    c:disc(x + d / 2, y + rh / 2, d / 2, col)
+    local t_n = c:text(tostring(rank), fpx(20), { bold = true, color = inkOn(col, tone) })
+    c:put(t_n, x + d / 2, y + rh / 2, "c", "mid")
+    local tx = x + d + px(16)
+    local t_f = c:text(figure, fpx(22), { bold = true, color = tone.fg })
+    local t_s = sub and c:text(sub, fpx(20), { color = tone.muted }) or nil
+    local right = t_f.w + (t_s and (t_s.w + px(14)) or 0)
+    local tw = w - (tx - x) - right - px(16)
+    local t_name = c:text(name, fpx(24), { bold = true, color = tone.fg, max_w = tw })
+    local bar_h = max(3, px(8))
+    local block = t_name.h + px(6) + bar_h
+    local ty = y + floor((rh - block) / 2)
+    c:put(t_name, tx, ty)
+    c:put(t_f, x + w, ty + t_name.base, "r", "base")
+    if t_s then c:put(t_s, x + w - t_f.w - px(14), ty + t_name.base, "r", "base") end
+    local by = ty + t_name.h + px(6)
+    local bw = x + w - tx
+    c:rrect(tx, by, bw, bar_h, L.sq and 0 or bar_h / 2, tone.track, tone.bg)
+    c:rrect(tx, by, max(bar_h, round(bw * A.clamp(frac, 0, 1))), bar_h, L.sq and 0 or bar_h / 2, col, tone.track)
+end
+
+local RECAP_DRAW = {}
+
+-- One bar of a recap chart: a downloaded style's own bar when it draws
+-- one (its chartBar, as on the other charts), a rounded one otherwise
+-- Which of the built-in chart looks the style uses (Cute's books and
+-- hearts, Cyber's segments, Dark Academia's candles), or nil for plain
+local function recapLook()
+    if cozyOn() then return "cute" end
+    if neonOn() then return "cyber" end
+    if candlesOn() then return "academia" end
+    return nil
+end
+
+-- Cyber's panel: dark glass with scanlines, two corners cut, a neon edge
+local function cyberPanel(c, L, x, y, w, h, col)
+    local px, tone = L.px, L.tone
+    local fill = A.mix(tone.bg, col, 0.1)
+    c:rect(x, y, w, h, fill)
+    local scan = A.mix(fill, col, 0.14)
+    for yy = y + px(3), y + h - 1, max(3, px(7)) do c:rect(x, yy, w, 1, scan) end
+    local ch = min(px(22), floor(min(w, h) * 0.22))
+    for k = 0, ch do
+        c:rect(x + w - ch + k, y + k, ch - k + 1, 1, tone.bg)
+        c:rect(x, y + h - ch + k, k + 1, 1, tone.bg)
+    end
+    c:polyline({ x, y, x + w - ch, y, x + w, y + ch, x + w, y + h, x + ch, y + h, x, y + h - ch, x, y }, max(2, px(3)), col)
+end
+
+-- One bar of a recap chart, standing on y + h: a downloaded style's own bar
+-- when it draws one, else the style's look (a book with a heart on the best
+-- for Cute, segments for Cyber, a candle for Dark Academia), else a rounded
+-- bar. Returns the height it took above the bar (a heart, a flame).
+local function recapBar(c, x, y, w, h, r, col, tone, o)
+    o = o or {}
+    if A.packHas and A.packHas("chartBar") then
+        local ok, done = pcall(A.packCall, "chartBar", c, x, y, w, h, tone, col, o)
+        if ok and done then return 0 end
+    end
+    local px = o.px or function(v) return v end
+    local look = recapLook()
+    if look == "cute" then
+        spineUp(c, x, y + h, w, h, o.current and col or spineColour(o.i or 1, tone), px)
+        if o.best then
+            local hs = min(max(w * 1.25, px(14)), px(30))
+            bestHeart(c, x + w / 2, y, hs, tone, px)
+            return hs + px(2)
+        end
+        return 0
+    elseif look == "cyber" then
+        local CY = neonOn()
+        if CY then CY.bar(c, x, y, w, h, col, tone.bg, px(3)); return 0 end
+    elseif look == "academia" then
+        local ACc = candlesOn()
+        if ACc then
+            ACc.candle(c, x + w / 2, y + h, w, h, o.current, not o.current, tone)
+            return o.current and min(floor(w * 1.7), px(46)) or 0
+        end
+    end
+    c:rrect(x, y, w, h, r, col, tone.bg)
+    return 0
+end
+
+-- ─── the downloadable styles' own things ───────────────────────────────────
+-- For the styles you can download, what the genres float as (and what marks
+-- the milestones and the page you're on): Christmas baubles, dachshund paw
+-- prints, forest leaves, gothic roses, honeycomb cells, ocean bubbles, space
+-- planets, winter snowballs. Each draws in a box `d` across centred on
+-- cx, cy, and says where its words go (dy, a fraction of d) and how wide
+-- they may be (w, a fraction of d). A style can bring its own with a
+-- `recapMark(c, cx, cy, d, col, tone, big)` in its draw.lua.
+local TOKENS = {}
+
+local function lighter(col, tone, t) return A.mix(col, { 255, 255, 255 }, t or 0.35) end
+local function darker(col, t) return A.mix(col, { 0, 0, 0 }, t or 0.3) end
+
+TOKENS.christmas = function(c, cx, cy, d, col, tone, big)
+    local line = darker(col, 0.35)
+    local cap = A.mix(tone.fg, { 200, 170, 80 }, 0.6)
+    c:sprite(cx, cy, d, 0, {
+        { "r", 0, -0.47, 0.1, 0.06, 0, 0.02, cap, darker(cap) },
+        { "e", 0, 0.04, 0.46, 0.46, 0, col, line },
+        big and { "e", 0, 0.04, 0.46, 0.1, 0, lighter(col, tone, 0.25), nil } or { "e", 0, 0, 0.001, 0.001, 0, col, nil },
+        { "e", -0.17, -0.14, 0.08, 0.05, -0.6, lighter(col, tone, 0.7), nil },
+    }, { lw = math.max(1, d * 0.025) })
+    return { dy = 0.04, w = 0.7 }
+end
+
+TOKENS.dachshund = function(c, cx, cy, d, col, tone, big)
+    local line = darker(col, 0.3)
+    c:sprite(cx, cy, d, 0, {
+        { "e", 0, 0.14, 0.34, 0.3, 0, col, line },
+        { "e", -0.37, -0.12, 0.11, 0.14, -0.35, col, line },
+        { "e", -0.14, -0.35, 0.11, 0.14, -0.1, col, line },
+        { "e", 0.14, -0.35, 0.11, 0.14, 0.1, col, line },
+        { "e", 0.37, -0.12, 0.11, 0.14, 0.35, col, line },
+    }, { lw = math.max(1, d * 0.02) })
+    return { dy = 0.15, w = 0.55 }
+end
+
+TOKENS.forest = function(c, cx, cy, d, col, tone, big)
+    c:sprite(cx, cy, d, 0, {
+        { "s", 0, 0.5, 0, 0.32, 0.03, darker(col, 0.4) },
+        { "v", 0, 0.4, 0.88, 0.62, -math.pi / 2, col, darker(col, 0.35), lighter(col, tone, 0.3) },
+    }, { lw = math.max(1, d * 0.02) })
+    return { dy = 0.0, w = 0.5 }
+end
+
+TOKENS.gothic = function(c, cx, cy, d, col, tone, big)
+    local line = darker(col, 0.4)
+    local parts = {}
+    for k = 0, 4 do
+        local a = k / 5 * 2 * math.pi - math.pi / 2
+        parts[#parts + 1] = { "e", math.cos(a) * 0.24, math.sin(a) * 0.24, 0.26, 0.2, a, col, line }
+    end
+    for k = 0, 4 do
+        local a = (k + 0.5) / 5 * 2 * math.pi - math.pi / 2
+        parts[#parts + 1] = { "e", math.cos(a) * 0.12, math.sin(a) * 0.12, 0.18, 0.14, a, lighter(col, tone, 0.12), line }
+    end
+    parts[#parts + 1] = { "e", 0, 0, 0.17, 0.17, 0, darker(col, 0.15), line }
+    c:sprite(cx, cy, d, 0, parts, { lw = math.max(1, d * 0.018) })
+    return { dy = 0, w = 0.36 }
+end
+
+TOKENS.honey = function(c, cx, cy, d, col, tone, big)
+    local parts = {}
+    local R = 0.48
+    local line = darker(col, 0.3)
+    for k = 0, 5 do
+        local a1 = k / 6 * 2 * math.pi + math.pi / 6
+        local a2 = (k + 1) / 6 * 2 * math.pi + math.pi / 6
+        parts[#parts + 1] = { "t", 0, 0, math.cos(a1) * R, math.sin(a1) * R, math.cos(a2) * R, math.sin(a2) * R, col, nil }
+    end
+    local r2 = R * 0.78
+    for k = 0, 5 do
+        local a1 = k / 6 * 2 * math.pi + math.pi / 6
+        local a2 = (k + 1) / 6 * 2 * math.pi + math.pi / 6
+        parts[#parts + 1] = { "t", 0, 0, math.cos(a1) * r2, math.sin(a1) * r2, math.cos(a2) * r2, math.sin(a2) * r2, lighter(col, tone, 0.12), nil }
+    end
+    c:sprite(cx, cy, d, 0, parts, {})
+    local pts = {}
+    for k = 0, 6 do
+        local a = k / 6 * 2 * math.pi + math.pi / 6
+        pts[#pts + 1] = cx + math.cos(a) * R * d
+        pts[#pts + 1] = cy + math.sin(a) * R * d
+    end
+    c:polyline(pts, math.max(1, d * 0.03), line)
+    return { dy = 0, w = 0.7 }
+end
+
+TOKENS.ocean = function(c, cx, cy, d, col, tone, big)
+    c:sprite(cx, cy, d, 0, {
+        { "e", 0, 0, 0.48, 0.48, 0, col, darker(col, 0.25) },
+        { "e", -0.2, -0.22, 0.13, 0.07, -0.7, lighter(col, tone, 0.75), nil },
+        { "e", 0.27, 0.25, 0.05, 0.03, -0.7, lighter(col, tone, 0.6), nil },
+    }, { lw = math.max(1, d * 0.03) })
+    return { dy = 0.02, w = 0.75 }
+end
+
+TOKENS.space = function(c, cx, cy, d, col, tone, big)
+    local ring = lighter(col, tone, 0.45)
+    -- the ring behind, the planet, the ring's front half over it
+    c:sprite(cx, cy, d, -0.35, { { "e", 0, 0, 0.62, 0.15, 0, ring, darker(ring, 0.3) } }, { lw = math.max(1, d * 0.02) })
+    c:sprite(cx, cy, d, 0, {
+        { "e", 0, 0, 0.4, 0.4, 0, col, darker(col, 0.3) },
+        { "e", 0.14, 0.16, 0.08, 0.05, 0.3, darker(col, 0.12), nil },
+        { "e", -0.18, 0.08, 0.05, 0.035, 0.3, darker(col, 0.12), nil },
+    }, { lw = math.max(1, d * 0.02) })
+    return { dy = -0.02, w = 0.62 }
+end
+
+TOKENS.winter = function(c, cx, cy, d, col, tone, big)
+    -- a snowball: snow white, edged in the colour, a shine and a shadow
+    local snow = A.mix({ 255, 255, 255 }, col, 0.12)
+    c:sprite(cx, cy, d, 0, {
+        { "e", 0, 0, 0.48, 0.48, 0, snow, col },
+        { "e", 0.1, 0.18, 0.3, 0.2, 0, A.mix(snow, col, 0.12), nil },
+        { "e", -0.18, -0.2, 0.1, 0.06, -0.7, { 255, 255, 255 }, nil },
+    }, { lw = math.max(2, d * 0.06) })
+    return { dy = 0, w = 0.72, ink = darker(col, 0.25) }
+end
+
+-- The downloaded style's id when it has a thing of its own here (or brings
+-- one), else nil
+local function packToken()
+    local st = A.styleNow and A.styleNow() or ""
+    local id = type(st) == "string" and st:match("^pack:(.+)$")
+    if not id then return nil end
+    if A.packHas and A.packHas("recapMark") then return id end
+    return TOKENS[id] and id or nil
+end
+
+-- Draw the style's thing; returns its text placement
+local function drawToken(id, c, cx, cy, d, col, tone, big)
+    if A.packHas and A.packHas("recapMark") then
+        local ok, res = pcall(A.packCall, "recapMark", c, cx, cy, d, col, tone, big)
+        if ok and res then return type(res) == "table" and res or { dy = 0, w = 0.6 } end
+    end
+    local f = TOKENS[id]
+    if f then return f(c, cx, cy, d, col, tone, big) end
+    c:disc(cx, cy, d / 2, col)
+    return { dy = 0, w = 0.7 }
+end
+
+-- ─── books as things: a book lying flat, and piles of them ──────────────────
+
+-- A book lying on its side, spine towards you: its cloth, a band near each
+-- end, and a label in the middle when there is room
+local function flatBook(c, L, x, y, w, h, col)
+    local px, tone = L.px, L.tone
+    c:rrect(x, y, w, h, L.sq and 0 or min(px(4), floor(h / 4)), col, tone.bg)
+    local band = A.mix(col, tone.fg, 0.4)
+    if h >= 6 and w >= px(40) then
+        local bw = max(1, px(3))
+        c:rect(x + floor(w * 0.07), y, bw, h, band)
+        c:rect(x + w - floor(w * 0.07) - bw, y, bw, h, band)
+    end
+    if h >= px(16) and w >= px(90) then
+        local lw, lh = floor(w * 0.32), max(3, floor(h * 0.42))
+        c:rect(x + floor((w - lw) / 2), y + floor((h - lh) / 2), lw, lh, A.mix(col, tone.bg, 0.55))
+    end
+end
+
+-- A cloth colour for the n-th book of a pile (a steady mix, the same each draw)
+local function clothOf(L, n, seed)
+    local tone = L.tone
+    local cols = rankColours(tone)
+    local list = { cols[1], cols[2], cols[3], A.mix(tone.bg, tone.fg, tone.dark and 0.5 or 0.62), cols[4], A.mix(tone.bg, tone.fg, 0.35) }
+    return list[((n * 7 + (seed or 0) * 3) % #list) + 1]
+end
+
+-- A pile of books, bottom up, in a column w wide standing on `base`;
+-- thick[i] is each book's thickness. Returns the top of the pile.
+local function pile(c, L, cx, base, w, thick, seed, tint)
+    local y = base
+    local s = seed or 1
+    for i, t in ipairs(thick) do
+        -- an entry may be { thickness, cloth } (a book's volumes share one)
+        local cloth
+        if type(t) == "table" then t, cloth = t[1], t[2] end
+        s = (s * 1103515245 + 12345) % 2147483648
+        local bw = floor(w * (0.72 + (s % 28) / 100))
+        local off = ((s % 3) - 1) * floor(w * 0.04)
+        y = y - t
+        flatBook(c, L, floor(cx - bw / 2 + off), y, bw, max(2, t - max(1, L.px(2))), tint or cloth or clothOf(L, i, seed))
+    end
+    return y
+end
+
+
+-- Genres: a map of your reading, each genre a block as big as its share of
+-- the time, the top one largest; and the one that grew
+RECAP_DRAW.genres = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local m = r.more
+    local list = {}
+    for i = 1, min(6, #m.genres) do list[i] = m.genres[i] end
+    local total = 0
+    for _, g in ipairs(list) do total = total + g.secs end
+    local top = headline(c, L, T("Where your time went"), A.tr(T("Your thing was %1"), list[1].name), L.top)
+    local bottom = L.bottom
+    if m.rising then
+        local t_r1 = c:text(T("\xE2\x80\xA6with a rising interest in"), fpx(26), { color = tone.fg, max_w = inner })
+        local t_r2 = c:text(m.rising.name, fpx(34), { bold = true, color = tone.accent, max_w = inner })
+        bottom = bottom - t_r1.h - t_r2.h
+        c:put(t_r1, pad, bottom)
+        c:put(t_r2, pad, bottom + t_r1.h)
+        bottom = bottom - px(24)
+    end
+    -- Cute: floating hearts, Dark Academia: wax seals, each as big as its
+    -- time, the biggest in the middle; the other styles: the map below
+    local tok = packToken()
+    if tok == "winter" and not (A.packHas and A.packHas("recapMark")) then
+        return RECAP_DRAW.snowman(c, L, r, list, total, top, bottom)
+    end
+    local look = tok and ("token:" .. tok) or recapLook()
+    if tok or look == "cute" or look == "academia" then
+        return RECAP_DRAW.genreBubbles(c, L, r, list, total, top, bottom, look)
+    end
+    -- the blocks: laid out row by row so each stays as square as it can
+    -- (a "squarified" map), biggest at the top left
+    local box = { x = pad, y = top, w = inner, h = bottom - top }
+    if box.h < px(120) then return end
+    local area = box.w * box.h
+    local items = {}
+    for i, g in ipairs(list) do items[i] = { i = i, g = g, a = area * g.secs / total } end
+    local rects = {}
+    local function worst(row, side)
+        local s, mx, mn = 0, 0, math.huge
+        for _, it in ipairs(row) do s = s + it.a; mx = max(mx, it.a); mn = min(mn, it.a) end
+        if s == 0 then return math.huge end
+        return max(side * side * mx / (s * s), (s * s) / (side * side * mn))
+    end
+    local function layRow(row, b)
+        local s = 0
+        for _, it in ipairs(row) do s = s + it.a end
+        if b.w >= b.h then
+            -- a column down the left
+            local cw = s / b.h
+            local y = b.y
+            for _, it in ipairs(row) do
+                local hh = it.a / cw
+                rects[it.i] = { x = b.x, y = y, w = cw, h = hh }
+                y = y + hh
+            end
+            return { x = b.x + cw, y = b.y, w = b.w - cw, h = b.h }
+        else
+            -- a row across the top
+            local rh = s / b.w
+            local x = b.x
+            for _, it in ipairs(row) do
+                local ww = it.a / rh
+                rects[it.i] = { x = x, y = b.y, w = ww, h = rh }
+                x = x + ww
+            end
+            return { x = b.x, y = b.y + rh, w = b.w, h = b.h - rh }
+        end
+    end
+    local b = box
+    local row = {}
+    local k = 1
+    while k <= #items do
+        local side = min(b.w, b.h)
+        local it = items[k]
+        local with = {}
+        for _, v in ipairs(row) do with[#with + 1] = v end
+        with[#with + 1] = it
+        if #row == 0 or worst(with, side) <= worst(row, side) then
+            row = with
+            k = k + 1
+        else
+            b = layRow(row, b)
+            row = {}
+        end
+    end
+    if #row > 0 then layRow(row, b) end
+    -- draw them: a gap between, rounded, the name, the hours and the share
+    local cols = rankColours(tone)
+    local gap = max(3, px(8))
+    for i, g in ipairs(list) do
+        local rc = rects[i]
+        if rc then
+            local x, y = round(rc.x + gap / 2), round(rc.y + gap / 2)
+            local w, h = round(rc.x + rc.w - gap / 2) - x, round(rc.y + rc.h - gap / 2) - y
+            local col = cols[i] or tone.fg
+            local ink = inkOn(col, tone)
+            local cyber = recapLook() == "cyber"
+            if cyber then
+                -- a neon panel: dark glass with scanlines, two corners cut,
+                -- an outline in the genre's colour and a meter along the foot
+                local fill = A.mix(tone.bg, col, 0.1)
+                c:rect(x, y, w, h, fill)
+                local scan = A.mix(fill, col, 0.14)
+                for yy = y + px(3), y + h - 1, max(3, px(7)) do c:rect(x, yy, w, 1, scan) end
+                local ch = min(px(26), floor(min(w, h) * 0.22))
+                for k = 0, ch do
+                    c:rect(x + w - ch + k, y + k, ch - k + 1, 1, tone.bg)
+                    c:rect(x, y + h - ch + k, k + 1, 1, tone.bg)
+                end
+                local lw = max(2, px(3))
+                c:polyline({ x, y, x + w - ch, y, x + w, y + ch, x + w, y + h, x + ch, y + h, x, y + h - ch, x, y }, lw, col)
+                -- the meter: its share in segments
+                local share = g.secs / max(1, m.total or total)
+                local segs = 12
+                local mh = max(4, px(10))
+                local my = y + h - px(14) - mh
+                local mx0 = x + px(16) + ch
+                local mw = w - px(32) - ch
+                if mw > px(60) and h > px(90) then
+                    local sw = (mw - (segs - 1) * px(4)) / segs
+                    for k = 0, segs - 1 do
+                        local on = (k + 0.5) / segs <= share * 2.2
+                        c:rect(round(mx0 + k * (sw + px(4))), my, max(2, floor(sw)), mh, on and col or A.mix(fill, col, 0.25))
+                    end
+                end
+                ink = col
+            else
+                c:rrect(x, y, w, h, L.sq and 0 or px(16), col, tone.bg)
+            end
+            local ip = px(16)
+            local room = w - 2 * ip
+            -- the bigger the block, the bigger its words
+            local scale = A.clamp(math.sqrt(w * h) / px(320), 0.55, 1.25)
+            local pct = floor(100 * g.secs / max(1, m.total or total) + 0.5)
+            local rank_s = cyber and string.format("[%02d]", i) or ("#" .. i)
+            local fig_s = cyber and (hoursText(g.secs) .. " // " .. pct .. "%") or (hoursText(g.secs) .. "  \xC2\xB7  " .. pct .. "%")
+            local t_rank = c:text(rank_s, max(L.minFont, floor(fpx(20) * scale)), { bold = true, color = ink })
+            local t_name = c:text(g.name, max(L.minFont, floor(fpx(34) * scale)), { bold = true, color = ink, max_w = room, caps = cyber })
+            local t_fig = c:text(fig_s, max(L.minFont, floor(fpx(22) * scale)), { color = cyber and tone.fg or ink, max_w = room })
+            local need = t_rank.h + t_name.h + t_fig.h
+            if room > px(40) and h - 2 * ip >= need then
+                c:put(t_rank, x + ip, y + ip)
+                c:put(t_name, x + ip, y + ip + t_rank.h)
+                c:put(t_fig, x + ip, y + ip + t_rank.h + t_name.h)
+            elseif room > px(30) and h - 2 * ip >= t_name.h then
+                c:put(t_name, x + ip, y + ip)
+                if h - 2 * ip >= t_name.h + t_fig.h then c:put(t_fig, x + ip, y + ip + t_name.h) end
+            else
+                local t_small = c:text(tostring(i), fpx(18), { bold = true, color = ink })
+                c:put(t_small, x + w / 2, y + h / 2, "c", "mid")
+            end
+        end
+    end
+end
+
+-- The genres as things floating together: hearts (Cute) or wax seals (Dark
+-- Academia), each as big as the time in it, a numbered key under them
+RECAP_DRAW.genreBubbles = function(c, L, r, list, total, top, bottom, look)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local cols = rankColours(tone)
+    if look == "cute" then
+        local pink = cozyHeart(tone)
+        cols = { pink, tone.accent, tone.accent2, A.mix(pink, tone.fg, 0.35), A.mix(tone.accent2, tone.bg, 0.4), A.mix(pink, tone.bg, 0.45) }
+    end
+    -- the key: a small mark, a number, the name
+    local items = {}
+    local d = px(32)
+    for i, g in ipairs(list) do items[i] = c:text(g.name, fpx(22), { color = tone.fg, max_w = inner / 2 }) end
+    local rows, row, row_w = {}, {}, 0
+    for i, t in ipairs(items) do
+        local iw = d + px(10) + t.w + px(28)
+        if row_w + iw > inner and #row > 0 then rows[#rows + 1] = { list = row, w = row_w }; row, row_w = {}, 0 end
+        row[#row + 1] = i; row_w = row_w + iw
+    end
+    if #row > 0 then rows[#rows + 1] = { list = row, w = row_w } end
+    local lh = max(d, items[1].h) + px(10)
+    local ly = bottom - #rows * lh
+    local tok = look:match("^token:(.+)$")
+    local function mark(cx, cy, size, col, n, big)
+        if tok then
+            return drawToken(tok, c, cx, cy, size, col, tone, big)
+        elseif look == "cute" then
+            c:heart(cx, cy, size, size * 0.92, { outer = 1, line = A.mix(col, tone.fg, 0.25), fill = col, track = col, t = max(1, px(2)) })
+        else
+            -- a seal: a ring of bumps round a disc, a ring pressed in it
+            local R = size / 2
+            local bumps = big and 18 or 10
+            for k = 0, bumps - 1 do
+                local a = k / bumps * 2 * math.pi
+                c:disc(cx + math.cos(a) * R * 0.88, cy + math.sin(a) * R * 0.88, R * 0.16, col)
+            end
+            c:disc(cx, cy, R * 0.9, col)
+            if big then c:ring(cx, cy, R * 0.72, max(1, px(2)), 1, A.mix(col, tone.bg, 0.35), A.mix(col, tone.bg, 0.35)) end
+        end
+        return { dy = (look == "cute") and -0.06 or 0, w = (look == "cute") and 0.7 or 0.72 }
+    end
+    for ri, rw in ipairs(rows) do
+        local x = pad + floor((inner - rw.w + px(28)) / 2)
+        local y = ly + (ri - 1) * lh
+        for _, i in ipairs(rw.list) do
+            local pl = mark(x + d / 2, y + lh / 2, d, cols[i] or tone.fg, i, false) or {}
+            local t_n = c:text(tostring(i), fpx(15), { bold = true, color = pl.ink or inkOn(cols[i] or tone.fg, tone) })
+            c:put(t_n, x + d / 2, y + lh / 2 + floor((pl.dy or 0) * d), "c", "mid")
+            c:put(items[i], x + d + px(10), y + lh / 2, "l", "mid")
+            x = x + d + px(10) + items[i].w + px(28)
+        end
+    end
+    -- the cluster: the biggest in the middle, the others round and over it
+    local box_y, box_h = top, ly - px(18) - top
+    if box_h < px(120) then return end
+    local maxs = list[1].secs
+    local R = {}
+    for i, g in ipairs(list) do R[i] = math.sqrt(g.secs / maxs) end
+    local pos = { { 0, 0 } }
+    local angles = { -0.6, 2.5, 1.1, 3.9, -1.9 }
+    for i = 2, #list do
+        local placed
+        for k = 0, 11 do
+            local a = angles[(i - 2) % #angles + 1] + k * 0.52
+            local dist = (R[1] + R[i]) * 0.8
+            local cand = { math.cos(a) * dist, math.sin(a) * dist }
+            local ok = true
+            for j = 2, i - 1 do
+                local dx, dy = cand[1] - pos[j][1], cand[2] - pos[j][2]
+                if math.sqrt(dx * dx + dy * dy) < (R[i] + R[j]) * 0.9 then ok = false break end
+            end
+            if ok then placed = cand break end
+        end
+        local a0 = angles[(i - 2) % #angles + 1]
+        pos[i] = placed or { math.cos(a0) * (R[1] + R[i]), math.sin(a0) * (R[1] + R[i]) }
+    end
+    local x0, x1, y0, y1 = 1e9, -1e9, 1e9, -1e9
+    for i = 1, #list do
+        x0 = min(x0, pos[i][1] - R[i]); x1 = max(x1, pos[i][1] + R[i])
+        y0 = min(y0, pos[i][2] - R[i]); y1 = max(y1, pos[i][2] + R[i])
+    end
+    local scale = min(inner / (x1 - x0), box_h / (y1 - y0))
+    local cx0 = pad + inner / 2 - (x0 + x1) / 2 * scale
+    local cy0 = box_y + box_h / 2 - (y0 + y1) / 2 * scale
+    for i = 1, #list do
+        local rr = R[i] * scale
+        local cx, cy = cx0 + pos[i][1] * scale, cy0 + pos[i][2] * scale
+        local col = cols[i] or tone.fg
+        -- a rim of the page round each, so the overlaps read as layers
+        if tok then
+            -- (the styles' things have their own outlines)
+        elseif look == "cute" then
+            c:heart(cx, cy, 2 * rr + px(10), (2 * rr + px(10)) * 0.92, { outer = 1, line = tone.bg, fill = tone.bg, track = tone.bg })
+        else
+            c:disc(cx, cy, rr + max(2, px(5)), tone.bg)
+        end
+        local pl = mark(cx, cy, 2 * rr, col, i, true) or {}
+        local ink = pl.ink or inkOn(col, tone)
+        local hrs = floor(list[i].secs / 3600)
+        local mins = floor((list[i].secs % 3600) / 60)
+        local big = hrs > 0 and (A.thousands(hrs) .. " h") or (mins .. " m")
+        -- a heart's middle sits a little above its box's
+        local ty = cy + (pl.dy or 0) * 2 * rr
+        local room = (pl.w or 0.7) * 2 * rr
+        local t_b = c:text(big, max(L.minFont, floor(min(fpx(40), rr * 0.4))), { bold = true, color = ink, serif = look == "academia" })
+        if t_b.w < room then
+            local small = hrs > 0 and mins > 0 and (mins .. " m") or nil
+            local t_s = small and c:text(small, max(L.minFont, floor(min(fpx(24), rr * 0.26))), { color = ink, serif = look == "academia" }) or nil
+            local bh = t_b.h + (t_s and t_s.h or 0)
+            c:put(t_b, cx, ty - bh / 2, "c")
+            if t_s and t_s.w < room then c:put(t_s, cx, ty - bh / 2 + t_b.h, "c") end
+        end
+    end
+end
+
+-- Winter: a snowman. Your top three genres are its snowballs, the biggest
+-- at the bottom, each edged in its colour with its hours on it; a face,
+-- a hat, stick arms and a scarf; the rest as snowballs in the snow beside it
+RECAP_DRAW.snowman = function(c, L, r, list, total, top, bottom)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local cols = rankColours(tone)
+    local function ball(cx, cy, rr, col)
+        TOKENS.winter(c, cx, cy, 2 * rr, col, tone, true)
+    end
+    -- the key, as for the other styles
+    local items = {}
+    local d = px(32)
+    for i, g in ipairs(list) do items[i] = c:text(g.name, fpx(22), { color = tone.fg, max_w = inner / 2 }) end
+    local rows, row, row_w = {}, {}, 0
+    for i, t in ipairs(items) do
+        local iw = d + px(10) + t.w + px(28)
+        if row_w + iw > inner and #row > 0 then rows[#rows + 1] = { list = row, w = row_w }; row, row_w = {}, 0 end
+        row[#row + 1] = i; row_w = row_w + iw
+    end
+    if #row > 0 then rows[#rows + 1] = { list = row, w = row_w } end
+    local lh = max(d, items[1].h) + px(10)
+    local ly = bottom - #rows * lh
+    for ri, rw in ipairs(rows) do
+        local x = pad + floor((inner - rw.w + px(28)) / 2)
+        local y = ly + (ri - 1) * lh
+        for _, i in ipairs(rw.list) do
+            ball(x + d / 2, y + lh / 2, d / 2, cols[i] or tone.fg)
+            local t_n = c:text(tostring(i), fpx(15), { bold = true, color = A.mix(cols[i] or tone.fg, { 0, 0, 0 }, 0.25) })
+            c:put(t_n, x + d / 2, y + lh / 2, "c", "mid")
+            c:put(items[i], x + d + px(10), y + lh / 2, "l", "mid")
+            x = x + d + px(10) + items[i].w + px(28)
+        end
+    end
+    -- the snowman: radii by time (the head never bigger than the body)
+    local ground = ly - px(30)
+    local hat_room = px(70)
+    local avail = ground - top - hat_room
+    local n = min(3, #list)
+    local w0 = { 1, 0.8, 0.62 }
+    local R = {}
+    for i = 1, n do
+        R[i] = math.sqrt(list[i].secs / list[1].secs)
+        R[i] = A.clamp(R[i], w0[i] * 0.7, w0[i])
+        if i > 1 then R[i] = min(R[i], R[i - 1] * 0.92) end
+    end
+    local sum = 0
+    for i = 1, n do sum = sum + 2 * R[i] * 0.9 end
+    local scale = min(avail / sum, inner * 0.36 / R[1])
+    local cx = pad + floor(inner * (#list > 3 and 0.4 or 0.5))
+    -- the snow it stands in
+    c:sprite(pad + inner / 2, ground, inner, 0, { { "e", 0, 0, 0.5, 0.04, 0, A.mix(tone.bg, { 255, 255, 255 }, 0.6), A.mix(tone.bg, tone.fg, 0.15) } }, { lw = max(1, px(2)) })
+    local y = ground
+    local centers = {}
+    for i = 1, n do
+        local rr = R[i] * scale
+        local cy = y - rr
+        centers[i] = { cy = cy, r = rr }
+        y = cy - rr * 0.8
+    end
+    -- stick arms from the middle ball, behind it
+    if n >= 2 then
+        local m = centers[2]
+        local arm = A.mix(tone.fg, { 120, 80, 40 }, 0.5)
+        local lw = max(3, px(6))
+        for _, sgn in ipairs({ -1, 1 }) do
+            local x1 = cx + sgn * m.r * 0.7
+            local y1 = m.cy - m.r * 0.1
+            local x2 = cx + sgn * m.r * 1.9
+            local y2 = m.cy - m.r * 0.75
+            c:polyline({ x1, y1, x2, y2 }, lw, arm)
+            local xm, ym = x1 + (x2 - x1) * 0.7, y1 + (y2 - y1) * 0.7
+            c:polyline({ xm, ym, xm + sgn * m.r * 0.15, ym - m.r * 0.35 }, max(2, px(4)), arm)
+        end
+    end
+    for i = 1, n do ball(cx, centers[i].cy, centers[i].r, cols[i] or tone.fg) end
+    -- the scarf between the two top balls, the face and the hat on the head
+    if n >= 2 then
+        local h = centers[n]
+        local scarf = tone.accent
+        local sy = h.cy + h.r * 0.88
+        c:rrect(floor(cx - h.r * 0.95), floor(sy - h.r * 0.13), floor(h.r * 1.9), max(4, floor(h.r * 0.26)), px(6), scarf, tone.bg)
+        c:rrect(floor(cx + h.r * 0.35), floor(sy), max(4, floor(h.r * 0.26)), floor(h.r * 0.7), px(6), scarf, tone.bg)
+    end
+    local h = centers[n]
+    local coal = { 40, 40, 48 }
+    c:disc(cx - h.r * 0.32, h.cy - h.r * 0.42, max(2, h.r * 0.08), coal)
+    c:disc(cx + h.r * 0.32, h.cy - h.r * 0.42, max(2, h.r * 0.08), coal)
+    c:sprite(cx + h.r * 0.24, h.cy - h.r * 0.18, h.r, 0, { { "t", -0.24, -0.08, -0.24, 0.08, 0.3, 0, { 240, 130, 40 }, { 200, 100, 30 } } }, { lw = 1 })
+    local hat = A.mix(tone.fg, { 0, 0, 0 }, 0.3)
+    local hw, hh = h.r * 1.1, min(hat_room - px(10), h.r * 0.95)
+    local brim_y = h.cy - h.r * 0.82
+    c:rect(floor(cx - hw / 2), floor(brim_y - hh), floor(hw), floor(hh), hat)
+    c:rect(floor(cx - hw / 2), floor(brim_y - hh * 0.32), floor(hw), max(3, floor(hh * 0.16)), tone.accent2)
+    c:rrect(floor(cx - hw * 0.8), floor(brim_y - px(4)), floor(hw * 1.6), max(4, px(10)), px(4), hat, tone.bg)
+    -- the hours on each ball (the head's under the eyes)
+    for i = 1, n do
+        local ce = centers[i]
+        local g = list[i]
+        local hrs = floor(g.secs / 3600)
+        local mins = floor((g.secs % 3600) / 60)
+        local big = hrs > 0 and (A.thousands(hrs) .. " h") or (mins .. " m")
+        local ink = A.mix(cols[i] or tone.fg, { 0, 0, 0 }, 0.3)
+        local t_b = c:text(big, max(L.minFont, floor(min(fpx(40), ce.r * 0.36))), { bold = true, color = ink })
+        local ty = ce.cy + ((i == n) and ce.r * 0.3 or 0)
+        if i == 2 and n >= 3 then ty = ce.cy + ce.r * 0.15 end
+        c:put(t_b, cx, ty, "c", "mid")
+    end
+    -- the others: snowballs in the snow beside it
+    local bx = cx + R[1] * scale + px(60)
+    for i = 4, #list do
+        local rr = max(px(26), min(R[1] * scale * 0.42, math.sqrt(list[i].secs / list[1].secs) * R[1] * scale))
+        if bx + rr * 2 > pad + inner then break end
+        ball(bx + rr, ground - rr * 0.9, rr, cols[i] or tone.fg)
+        local hrs = floor(list[i].secs / 3600)
+        local big = hrs > 0 and (A.thousands(hrs) .. " h") or (floor(list[i].secs / 60) .. " m")
+        local t_b = c:text(big, max(L.minFont, floor(min(fpx(26), rr * 0.5))), { bold = true, color = A.mix(cols[i] or tone.fg, { 0, 0, 0 }, 0.3) })
+        if t_b.w < rr * 1.6 then c:put(t_b, bx + rr, ground - rr * 0.9, "c", "mid") end
+        bx = bx + rr * 2 + px(20)
+    end
+end
+
+-- People: your top author, big, and your top five as piles of their books,
+-- each book as thick as the time you spent in it
+RECAP_DRAW.people = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local list = r.more.authors
+    local top = headline(c, L, T("Your people"), T("You found your people"), L.top)
+    local first = list[1]
+    local t_l = c:text(T("Your top author"), fpx(22), { bold = true, caps = true, color = tone.muted })
+    c:put(t_l, L.w / 2, top, "c")
+    local t_name = c:textbox(first.name, fpx(L.narrow and 52 or 62), inner, 2, { bold = true, color = tone.accent, align = "center" })
+    c:put(t_name, pad + floor((inner - t_name.w) / 2), top + t_l.h + px(4))
+    local sub = A.tr(T("%1 together"), hoursText(first.secs)) .. "  \xC2\xB7  " .. A.plural(first.books, "book", "books")
+    local t_sub = c:text(sub, fpx(24), { color = tone.fg, max_w = inner })
+    local y = top + t_l.h + px(4) + t_name.h + px(4)
+    c:put(t_sub, L.w / 2, y, "c")
+    y = y + t_sub.h + px(40)
+    -- the piles: one per author, names under them, hours over them
+    local n = min(5, #list)
+    local t_nm = c:text("X", fpx(20), { bold = true })
+    local t_hr = c:text("X", fpx(22), { bold = true })
+    local base = L.bottom - t_nm.h * 2 - px(14)
+    local max_h = base - y - t_hr.h - px(10)
+    if max_h < px(80) then return end
+    local slot = inner / n
+    local pw = min(floor(slot * 0.9), px(240))
+    local scale = max_h / max(1, first.secs)
+    for i = 1, n do
+        local a = list[i]
+        local cx = pad + floor((i - 0.5) * slot)
+        -- each book's share of the pile, the most-read at the bottom
+        local books = {}
+        for _, b in ipairs(a.list or {}) do books[#books + 1] = b end
+        table.sort(books, function(p, q) return (p.secs or 0) > (q.secs or 0) end)
+        -- (a book thicker than a real one is shown as its volumes)
+        local thick = {}
+        local cap = px(34)
+        local secs_list = {}
+        for _, b in ipairs(books) do secs_list[#secs_list + 1] = b.secs or 0 end
+        if #secs_list == 0 then secs_list[1] = a.secs end
+        for k, v in ipairs(secs_list) do
+            local t = max(px(10), floor(v * scale))
+            local cloth = clothOf(L, k, i * 13)
+            while t > cap * 1.5 do thick[#thick + 1] = { cap, cloth }; t = t - cap end
+            thick[#thick + 1] = { t, cloth }
+        end
+        local topy = pile(c, L, cx, base, pw, thick, i * 13)
+        -- the shelf under them all
+        local t_h = c:text(hoursText(a.secs), fpx(22), { bold = true, color = i == 1 and tone.accent or tone.fg })
+        c:put(t_h, cx, topy - px(8), "c", "base")
+        local t_n = c:textbox(a.name, fpx(20), floor(slot) - px(10), 2, { bold = true, color = i == 1 and tone.accent or tone.fg, align = "center" })
+        c:put(t_n, cx - floor(t_n.w / 2), base + px(14))
+    end
+    c:rrect(pad - px(6), base, inner + px(12), max(4, px(10)), L.sq and 0 or px(3), A.mix(tone.fg, tone.bg, 0.25), tone.bg)
+end
+
+-- Series: the one binged, its covers in a row, and the others
+RECAP_DRAW.series = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local list = r.more.series
+    local first = list[1]
+    local head = first.books >= 2 and A.tr(T("You binged %1"), first.name) or A.tr(T("Your series: %1"), first.name)
+    local top = headline(c, L, T("On repeat"), head, L.top)
+    -- the covers of its books, in series order
+    local books = first.list
+    local rows_left = min(3, #list - 1)
+    local row_h = px(72)
+    local cover_h = min(px(300), L.bottom - top - px(90) - (rows_left > 0 and (rows_left * row_h + px(50)) or 0))
+    if cover_h >= px(110) then
+        local cw = round(cover_h * 2 / 3)
+        local n = min(#books, 8)
+        local step = cw + px(14)
+        if n * step - px(14) > inner then step = floor((inner - cw) / max(1, n - 1)) end
+        local span = cw + (n - 1) * step
+        local x = pad + floor((inner - span) / 2)
+        for i = 1, n do
+            local b = books[i]
+            c:cover(b.fp, x + (i - 1) * step, top, cw, cover_h, { title = b.title, edge = tone.fg, border = max(1, px(2)) })
+            if b.fp then c:region("sbook:" .. i, x + (i - 1) * step, top, (i == n) and cw or step, cover_h) end
+        end
+        top = top + cover_h + px(16)
+    end
+    -- "4 books · 38 h · in 5 weeks"
+    local days = max(1, floor((first.last - first.first) / 86400) + 1)
+    local line = A.plural(first.books, "book", "books") .. "  \xC2\xB7  " .. hoursText(first.secs)
+    if first.books >= 2 then line = line .. "  \xC2\xB7  " .. A.tr(T("in %1"), spanText(days)) end
+    local t_line = c:text(line, fpx(28), { bold = true, color = tone.fg, max_w = inner })
+    c:put(t_line, L.w / 2, top, "c")
+    top = top + t_line.h + px(30)
+    if rows_left > 0 and top + row_h <= L.bottom then
+        local t_also = c:label(T("Also in series"), fpx(20), pad, top, { bold = true, caps = true, color = tone.muted })
+        top = top + t_also.h + px(8)
+        local cols = rankColours(tone)
+        for i = 1, rows_left do
+            if top + row_h > L.bottom then break end
+            local e = list[i + 1]
+            rankRow(c, L, pad, top, inner, row_h, i + 1, e.name, e.secs / first.secs, hoursText(e.secs),
+                cols[i + 1] or tone.fg, A.plural(e.books, "book", "books"))
+            top = top + row_h
+        end
+    end
+    r.series_files = {}
+    for i, b in ipairs(books) do r.series_files[i] = b.fp end
+end
+
+-- Books: the five you spent most time in, with their covers
+RECAP_DRAW.books = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local list = r.more.books
+    local top = headline(c, L, T("Where you lived"), T("The books you spent the most time in"), L.top)
+    local n = #list
+    local gap = px(16)
+    local t1 = c:text("X", fpx(26), { bold = true })
+    local t2 = c:text("X", fpx(20))
+    local need = t1.h + t2.h + px(10) + max(3, px(10))
+    local rh = min(px(190), floor((L.bottom - top - (n - 1) * gap) / n))
+    rh = max(rh, need)
+    n = min(n, floor((L.bottom - top + gap) / (rh + gap)))
+    local maxs = list[1].secs
+    local cols = rankColours(tone)
+    for i = 1, n do
+        local b = list[i]
+        local y = top + (i - 1) * (rh + gap)
+        local ch = rh
+        local cw = round(ch * 2 / 3)
+        c:cover(b.fp, pad, y, cw, ch, { title = b.title, edge = tone.fg, border = max(1, px(2)) })
+        -- the rank on the cover's corner
+        local d = max(px(30), floor(cw * 0.32))
+        c:disc(pad + cw, y + px(4), d / 2, cols[i] or tone.fg)
+        local t_rank = c:text(tostring(i), max(L.minFont, floor(d * 0.55)), { bold = true, color = inkOn(cols[i] or tone.fg, tone) })
+        c:put(t_rank, pad + cw, y + px(4), "c", "mid")
+        local x = pad + cw + d / 2 + px(18)
+        local w = pad + inner - x
+        local bar_h = max(3, px(10))
+        local t_f = c:text(hoursText(b.secs), fpx(26), { bold = true, color = cols[i] or tone.fg })
+        local t_t = c:text(b.title or "?", fpx(26), { bold = true, color = tone.fg, max_w = w - t_f.w - px(16) })
+        local by_line = (b.author and (b.author .. "  \xC2\xB7  ") or "") .. A.plural(b.pages or 0, "page", "pages")
+        local t_a = c:text(by_line, fpx(20), { color = tone.muted, max_w = w })
+        local block = t_t.h + t_a.h + px(10) + bar_h
+        local ty = y + floor((ch - block) / 2)
+        c:put(t_t, x, ty)
+        c:put(t_f, x + w, ty + t_t.base, "r", "base")
+        c:put(t_a, x, ty + t_t.h)
+        local by = ty + t_t.h + t_a.h + px(10)
+        c:rrect(x, by, w, bar_h, L.sq and 0 or bar_h / 2, tone.track, tone.bg)
+        c:rrect(x, by, max(bar_h, round(w * b.secs / maxs)), bar_h, L.sq and 0 or bar_h / 2, cols[i] or tone.fg, tone.track)
+        if b.fp then c:region("lbook:" .. i, pad, y, inner, ch) end
+    end
+end
+
+-- Covers: every book finished in the year, cover to cover, in order
+RECAP_DRAW.covers = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local list = {}
+    for _, it in ipairs(r.finished or {}) do list[#list + 1] = it end
+    table.sort(list, function(a, b)
+        local ka, kb = (a.month or 0) * 100 + (a.day or 0), (b.month or 0) * 100 + (b.day or 0)
+        if ka ~= kb then return ka < kb end
+        return (a.title or "") < (b.title or "")
+    end)
+    local n = #list
+    local top = headline(c, L, T("Every book finished"),
+        n == 1 and T("One book, cover to cover") or A.tr(T("%1 books, cover to cover"), n), L.top)
+    local avail_h = L.bottom - top
+    -- the biggest covers that fit them all (at least a thumbnail)
+    local gap = px(12)
+    local best_cols, best_w = 1, 0
+    for cols = 1, 14 do
+        local cw = floor((inner - (cols - 1) * gap) / cols)
+        local rows = ceil(n / cols)
+        local ch = round(cw * 1.5)
+        if rows * ch + (rows - 1) * gap <= avail_h and cw > best_w then best_cols, best_w = cols, cw end
+    end
+    if best_w == 0 then
+        best_cols = 14
+        best_w = floor((inner - 13 * gap) / 14)
+    end
+    local cw = min(best_w, px(220))
+    local ch = round(cw * 1.5)
+    local cols = best_cols
+    local rows_fit = max(1, floor((avail_h + gap) / (ch + gap)))
+    local shown = min(n, rows_fit * cols)
+    local grid_w = cols * cw + (cols - 1) * gap
+    local x0 = pad + floor((inner - grid_w) / 2)
+    local files = {}
+    for i = 1, shown do
+        local it = list[i]
+        local ci, ri = (i - 1) % cols, floor((i - 1) / cols)
+        local x, y = x0 + ci * (cw + gap), top + ri * (ch + gap)
+        if i == shown and shown < n then
+            c:rrect(x, y, cw, ch, L.sq and 0 or px(8), tone.soft or tone.track)
+            local t = c:text("+" .. (n - shown + 1), max(L.minFont, floor(cw * 0.3)), { bold = true, color = tone.fg })
+            c:put(t, x + cw / 2, y + ch / 2, "c", "mid")
+            c:region("books", x, y, cw, ch)
+        else
+            c:cover(it.fp, x, y, cw, ch, { title = it.title, edge = tone.fg, border = max(1, px(2)) })
+            files[#files + 1] = it.fp
+            c:region("cover:" .. i, x, y, cw, ch)
+        end
+    end
+    r.cover_files = files
+    r.cover_list = list
+end
+
+-- Rhythm: your day hour by hour (morning, afternoon, evening and night
+-- shaded behind), how it splits between them, the days of the week, and the
+-- whole year day by day
+RECAP_DRAW.rhythm = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local kind = readerKind(r.top_hour) or T("Reader")
+    local top = headline(c, L, T("When you read"), kind, L.top)
+    local bottom = L.bottom
+    -- the year, day by day, along the bottom: a column a week
+    local days = r.days or {}
+    local jan1 = os.time{ year = r.year, month = 1, day = 1, hour = 12 }
+    local wd0 = tonumber(os.date("%w", jan1))
+    local ndays = os.date("*t", os.time{ year = r.year, month = 12, day = 31, hour = 12 }).yday
+    local weeks = floor((wd0 + ndays - 1) / 7) + 1
+    local cell = floor(inner / weeks)
+    if cell >= 4 then
+        local gapc = max(1, floor(cell * 0.18))
+        local hy = bottom - cell * 7
+        local t_lbl = c:text(T("Every day of the year"), fpx(20), { bold = true, caps = true, color = tone.muted })
+        c:put(t_lbl, pad, hy - t_lbl.h - px(8))
+        local maxv = 0
+        for _, v in pairs(days) do if v.secs > maxv then maxv = v.secs end end
+        local hx = pad + floor((inner - weeks * cell) / 2)
+        for d = 0, ndays - 1 do
+            local t = os.date("*t", jan1 + d * 86400)
+            local v = days[string.format("%04d-%02d-%02d", t.year, t.month, t.day)]
+            local col = tone.track
+            if v and v.secs > 0 and maxv > 0 then
+                col = A.mix(A.mix(tone.track, tone.accent, 0.35), tone.accent, math.sqrt(v.secs / maxv))
+            end
+            c:rect(hx + floor((wd0 + d) / 7) * cell, hy + ((wd0 + d) % 7) * cell, cell - gapc, cell - gapc, col)
+        end
+        bottom = hy - t_lbl.h - px(8) - px(28)
+    end
+    local hours = r.hours or {}
+    local maxh, total = 0, 0
+    for hr = 0, 23 do maxh = max(maxh, hours[hr] or 0); total = total + (hours[hr] or 0) end
+    if maxh == 0 then return end
+    -- the parts of the day: when each starts and ends
+    local PARTS = {
+        { from = 5, to = 12, label = T("Morning") },
+        { from = 12, to = 17, label = T("Afternoon") },
+        { from = 17, to = 21, label = T("Evening") },
+        { from = 21, to = 29, label = T("Night") },
+    }
+    local function partOf(hr)
+        local h2 = hr < 5 and hr + 24 or hr
+        for i, p in ipairs(PARTS) do if h2 >= p.from and h2 < p.to then return i end end
+        return 4
+    end
+    local share = { 0, 0, 0, 0 }
+    for hr = 0, 23 do local i = partOf(hr); share[i] = share[i] + (hours[hr] or 0) end
+    local best_part = 1
+    for i = 2, 4 do if share[i] > share[best_part] then best_part = i end end
+
+    -- the split: one long bar in four, the part you read most in the accent
+    local t_pp = c:text("100%", fpx(30), { bold = true })
+    local t_pl = c:text("X", fpx(19), { bold = true, caps = true })
+    local split_h = t_pp.h + t_pl.h + px(10) + max(6, px(16))
+    local week_h = px(124)
+    local chart_h = bottom - top - split_h - px(30) - week_h - px(30)
+    if chart_h < px(140) then week_h = 0; chart_h = bottom - top - split_h - px(30) end
+    -- the day, hour by hour, from 5 in the morning round to 5 the next
+    local t_x = c:text("12", fpx(18), { bold = true })
+    local bars_h = chart_h - t_x.h - px(8)
+    -- room above the bars for the parts' names and the peak's time
+    local t_band = c:text("X", fpx(17), { bold = true, caps = true })
+    local t_peak = c:text("0", fpx(19), { bold = true })
+    local head_room = t_band.h + px(8) + t_peak.h + px(8)
+    -- and for the style's crown on the busiest hour (a heart, a flame)
+    local look = recapLook()
+    if look == "cute" then head_room = head_room + px(26) elseif look == "academia" then head_room = head_room + px(40) end
+    local slot = inner / 24
+    local bw = max(2, floor(slot * 0.66))
+    local base_y = top + bars_h
+    for k = 0, 23 do
+        local hr = (k + 5) % 24
+        local i = partOf(hr)
+        -- the part of the day it's in, as a faint band behind
+        if k == 0 or partOf((k + 4) % 24) ~= i then
+            local span = 0
+            for j = k, 23 do if partOf((j + 5) % 24) == i then span = span + 1 else break end end
+            if i % 2 == 0 then
+                c:rect(pad + floor(k * slot), top, floor(span * slot), bars_h, tone.soft or A.mix(tone.bg, tone.track, 0.5))
+            end
+            local t_p = c:text(PARTS[i].label, fpx(17), { bold = true, caps = true, color = tone.muted, max_w = floor(span * slot) - px(10) })
+            c:put(t_p, pad + floor(k * slot) + px(6), top + px(6))
+        end
+        local v = hours[hr] or 0
+        local x = pad + floor(k * slot + (slot - bw) / 2)
+        if v > 0 then
+            local bh = max(px(4), floor((bars_h - head_room) * v / maxh + 0.5))
+            local col = (hr == r.top_hour) and tone.accent or A.mix(tone.bg, tone.fg, tone.dark and 0.6 or 0.5)
+            local extra = recapBar(c, x, base_y - bh, bw, bh, L.sq and 0 or min(px(6), floor(bw / 3)), col, tone,
+                { current = hr == r.top_hour, best = hr == r.top_hour, i = k + 1, px = px })
+            bh = bh + (extra or 0)
+            if hr == r.top_hour then
+                local t_v = c:text(hourText(hr), fpx(19), { bold = true, color = tone.accent })
+                c:put(t_v, A.clamp(x + bw / 2, pad + t_v.w / 2, pad + inner - t_v.w / 2), base_y - bh - px(6), "c", "base")
+            end
+        end
+        if hr % 6 == 0 then
+            local t_h = c:text(hourText(hr), fpx(18), { bold = true, color = tone.muted })
+            c:put(t_h, A.clamp(x + bw / 2, pad + t_h.w / 2, pad + inner - t_h.w / 2), base_y + px(8), "c")
+        end
+    end
+    c:rect(pad, base_y, inner, max(1, px(2)), tone.track)
+    local y = top + chart_h + px(30)
+    -- the split: four columns (a swatch, the share, the part), then one
+    -- bar cut in their proportions
+    local bar_h = max(6, px(16))
+    local cols = { A.mix(tone.bg, tone.fg, 0.3), A.mix(tone.bg, tone.fg, 0.45), A.mix(tone.bg, tone.fg, 0.62), A.mix(tone.bg, tone.fg, 0.8) }
+    local colw = inner / 4
+    local sw = max(8, px(16))
+    for i = 1, 4 do
+        local f = total > 0 and share[i] / total or 0
+        local col = (i == best_part) and tone.accent or cols[i]
+        local x = pad + floor((i - 1) * colw)
+        local t_pc = c:text(floor(f * 100 + 0.5) .. "%", fpx(30), { bold = true, color = (i == best_part) and tone.accent or tone.fg })
+        local t_lb = c:text(PARTS[i].label, fpx(19), { bold = true, caps = true, color = tone.muted, max_w = colw - sw - px(18) })
+        c:rrect(x, y + floor((t_pc.h - sw) / 2), sw, sw, L.sq and 0 or sw / 4, col, tone.bg)
+        c:put(t_pc, x + sw + px(10), y)
+        c:put(t_lb, x + sw + px(10), y + t_pc.h)
+    end
+    local x = pad
+    local by = y + t_pp.h + t_pl.h + px(10)
+    for i = 1, 4 do
+        local f = total > 0 and share[i] / total or 0
+        local w = (i == 4) and (pad + inner - x) or round(inner * f)
+        if w > 0 then c:rect(x, by, w, bar_h, (i == best_part) and tone.accent or cols[i]) end
+        x = x + w
+    end
+    y = y + split_h + px(30)
+    -- the week: a column a day, the favourite in the accent
+    if week_h > 0 and r.days then
+        local wd = { 0, 0, 0, 0, 0, 0, 0 }
+        for key, v in pairs(r.days) do
+            local yy, mo, d = key:match("^(%d+)-(%d+)-(%d+)$")
+            if yy then
+                local i = tonumber(os.date("%w", os.time{ year = tonumber(yy), month = tonumber(mo), day = tonumber(d), hour = 12 })) + 1
+                wd[i] = wd[i] + v.secs
+            end
+        end
+        local maxw = 0
+        for i = 1, 7 do maxw = max(maxw, wd[i]) end
+        local first = A.firstWeekday and A.firstWeekday() or 2
+        local t_d0 = c:text("Mon", fpx(19), { bold = true })
+        local colw = inner / 7
+        local cbw = floor(colw * 0.62)
+        local cb = y + week_h - t_d0.h - px(6)
+        for k = 0, 6 do
+            local i = ((first - 1 + k) % 7) + 1
+            local cx = pad + floor(k * colw + colw / 2)
+            local f = maxw > 0 and wd[i] / maxw or 0
+            local crown = 0
+            local lk = recapLook()
+            if lk == "cute" then crown = min(max(cbw * 1.25, px(14)), px(30)) + px(4)
+            elseif lk == "academia" then crown = min(floor(cbw * 1.7), px(46)) end
+            local bh = max(px(4), floor((cb - y - px(4) - crown) * f))
+            local best = (i == r.top_weekday)
+            recapBar(c, cx - cbw / 2, cb - bh, cbw, bh, L.sq and 0 or min(px(8), floor(cbw / 4)),
+                best and tone.accent or A.mix(tone.bg, tone.fg, tone.dark and 0.6 or 0.5), tone, { current = best, best = best, i = k + 1, px = px })
+            local name = A.date("%a", os.time{ year = 2024, month = 1, day = 6 + i, hour = 12 })
+            local t_d = c:text(name, fpx(19), { bold = true, color = best and tone.accent or tone.fg })
+            c:put(t_d, cx, cb + px(6), "c")
+        end
+    end
+end
+
+
+-- ─── more pages: highlights, the shelf, pace, milestones, last year ─────────
+
+local function median(list)
+    local t = {}
+    for _, v in ipairs(list or {}) do if v >= 60 then t[#t + 1] = v end end
+    if #t == 0 then return nil end
+    table.sort(t)
+    return t[floor((#t + 1) / 2)], #t
+end
+
+-- "Mar 4"
+local function shortDate(y, m, d)
+    return (A.date("%b %d", os.time{ year = y, month = m, day = d or 1, hour = 12 }):gsub(" 0(%d)$", " %1"))
+end
+
+-- Highlights: the podium of your most-highlighted books, and one of the
+-- lines, framed
+RECAP_DRAW.highlights = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local n = r.highlights or 0
+    local top = headline(c, L, T("Your highlights"),
+        n == 1 and T("One line worth keeping") or A.tr(T("%1 lines worth keeping"), A.thousands(n)), L.top)
+    local books = r.hl_books or {}
+    local avail = L.bottom - top
+    -- the quote card at the bottom
+    local quote_h = r.quote and min(px(280), floor(avail * 0.32)) or 0
+    local months_h = 0
+    local podium_h = avail - quote_h - months_h - (quote_h > 0 and px(30) or 0) - px(30)
+    -- the podium: second, first, third; covers standing on blocks
+    if #books > 0 and podium_h >= px(200) then
+        local order = { 2, 1, 3 }
+        local slot = inner / 3
+        local cols = rankColours(tone)
+        local t_cnt = c:text("0", fpx(26), { bold = true })
+        for k, rank in ipairs(order) do
+            local b = books[rank]
+            if b then
+                local block_h = ({ floor(podium_h * 0.17), floor(podium_h * 0.24), floor(podium_h * 0.11) })[k]
+                local bx = pad + floor((k - 1) * slot) + px(10)
+                local bw = floor(slot) - px(20)
+                local by = top + podium_h - block_h
+                local cy_look = recapLook() == "cyber"
+                if cy_look then cyberPanel(c, L, bx, by, bw, block_h, cols[rank] or tone.fg)
+                else c:rrect(bx, by, bw, block_h, L.sq and 0 or px(10), cols[rank] or tone.fg, tone.bg) end
+                local t_r = c:text(cy_look and string.format("[%02d]", rank) or tostring(rank), max(L.minFont, min(fpx(40), floor(block_h * 0.6))),
+                    { bold = true, color = cy_look and (cols[rank] or tone.fg) or inkOn(cols[rank] or tone.fg, tone) })
+                c:put(t_r, bx + bw / 2, by + block_h / 2, "c", "mid")
+                -- the cover on top, and the count over it
+                local ch = by - top - px(12) - t_cnt.h - px(6)
+                if rank ~= 1 then ch = floor(ch * 0.86) end
+                local cw = min(round(ch * 2 / 3), bw - px(20))
+                ch = round(cw * 1.5)
+                local cx = bx + floor((bw - cw) / 2)
+                local cy = by - px(10) - ch
+                c:cover(b.fp, cx, cy, cw, ch, { title = b.title or (b.fp and (D.info(b.fp) or {}).title), edge = tone.fg, border = max(1, px(2)) })
+                local t_c = c:text(A.plural(b.n, "highlight", "highlights"), fpx(rank == 1 and 26 or 22), { bold = true, color = rank == 1 and tone.accent or tone.fg, max_w = bw })
+                c:put(t_c, bx + bw / 2, cy - px(6), "c", "base")
+                if b.fp and not D.isGone(b.fp) then c:region("hbook:" .. rank, bx, cy, bw, by + block_h - cy) end
+            end
+        end
+        top = top + podium_h + px(30)
+    else
+        top = top + max(0, podium_h) + px(30)
+    end
+    -- the line, framed like a card
+    if quote_h > 0 and r.quote then
+        local qh = min(quote_h, L.bottom - top)
+        if qh >= px(120) then
+            if recapLook() == "cyber" then cyberPanel(c, L, pad, top, inner, qh, tone.accent)
+            else c:frame(pad, top, inner, qh, L.sq and 0 or px(18), max(2, px(3)), tone.accent, tone.soft or tone.bg) end
+            local t_mark = c:text("\xE2\x80\x9C", fpx(80), { serif = true, bold = true, color = tone.accent })
+            c:put(t_mark, pad + px(20), top - floor(t_mark.h * 0.18))
+            local src = r.quote.fp and D.info(r.quote.fp)
+            local title = (src and src.title) or r.quote.title
+            local t_src = title and c:text("\xE2\x80\x94 " .. title, fpx(20), { bold = true, color = tone.muted, max_w = inner - px(100) }) or nil
+            local qsize = fpx(26)
+            local line_h = c:text("Xg", qsize, { serif = true, italic = true }).h
+            local lines = max(1, floor((qh - px(36) - (t_src and t_src.h + px(8) or 0)) / line_h))
+            local t_q = c:textbox(r.quote.text, qsize, inner - px(100), min(4, lines), { serif = true, italic = true, color = tone.fg })
+            local qy = top + floor((qh - t_q.h - (t_src and t_src.h + px(8) or 0)) / 2)
+            c:put(t_q, pad + px(70), qy)
+            if t_src then c:put(t_src, pad + px(70), qy + t_q.h + px(8)) end
+            c:region("quote", pad, top, inner, qh)
+        end
+    end
+    r.hl_files = {}
+    for i, b in ipairs(books) do r.hl_files[i] = b.fp end
+end
+
+-- The shelf: every book finished as a spine, thick as its pages, coloured
+-- by its genre, on as many shelves as it takes
+RECAP_DRAW.shelf = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local list = {}
+    local total_pages = 0
+    for _, it in ipairs(r.finished or {}) do
+        list[#list + 1] = it
+        total_pages = total_pages + (tonumber(it.pages) or 0)
+    end
+    table.sort(list, function(a, b)
+        local ka, kb = (a.month or 0) * 100 + (a.day or 0), (b.month or 0) * 100 + (b.day or 0)
+        if ka ~= kb then return ka < kb end
+        return (a.title or "") < (b.title or "")
+    end)
+    local head = total_pages > 0 and A.tr(T("%1 pages on one shelf"), A.thousands(total_pages)) or T("Your year on a shelf")
+    local top = headline(c, L, T("Your year on a shelf"), head, L.top)
+    -- the colours: the year's top genres, then a neutral
+    local gcol = {}
+    local cols = rankColours(tone)
+    for i, g in ipairs((r.more or {}).genres or {}) do
+        if i > 5 then break end
+        gcol[g.name:lower()] = { col = cols[i], name = g.name }
+    end
+    local neutral = A.mix(tone.bg, tone.fg, tone.dark and 0.5 or 0.38)
+    -- (a book with no genre, or none of the top ones: a cloth of the
+    -- style's colours, so the shelf is never grey)
+    local function colourOf(it, n)
+        local info = it.fp and not D.isGone(it.fp) and D.info(it.fp)
+        local gs = (info and info.genres) or it.genres or {}
+        for _, g in ipairs(gs) do
+            local e = type(g) == "string" and gcol[g:lower()]
+            if e then return e.col end
+        end
+        -- (a book with no genre: one of the style's colours, not grey)
+        return cols[((n or 1) % #cols) + 1]
+    end
+    -- the facts under the shelves
+    local longest, shortest
+    for _, it in ipairs(list) do
+        local p = tonumber(it.pages) or 0
+        if p > 0 then
+            if not longest or p > (tonumber(longest.pages) or 0) then longest = it end
+            if not shortest or p < (tonumber(shortest.pages) or 0) then shortest = it end
+        end
+    end
+    local facts = {}
+    if longest then facts[#facts + 1] = { T("Longest"), longest.title, A.plural(tonumber(longest.pages), "page", "pages") } end
+    if shortest and shortest ~= longest then facts[#facts + 1] = { T("Shortest"), shortest.title, A.plural(tonumber(shortest.pages), "page", "pages") } end
+    if total_pages > 0 and #list > 1 then
+        local n_p = 0
+        for _, it in ipairs(list) do if (tonumber(it.pages) or 0) > 0 then n_p = n_p + 1 end end
+        facts[#facts + 1] = { T("Average"), A.plural(floor(total_pages / max(1, n_p) + 0.5), "page", "pages"), nil }
+    end
+    local t_fl = c:text("X", fpx(18), { bold = true, caps = true })
+    local t_fv = c:text("X", fpx(24), { bold = true })
+    local t_fs = c:text("X", fpx(19))
+    local facts_h = #facts > 0 and (t_fl.h + t_fv.h + t_fs.h + px(10)) or 0
+    local bottom = L.bottom - facts_h - (facts_h > 0 and px(24) or 0)
+    -- the spines' widths: by pages, between a slim and a thick one
+    local minp, maxp = math.huge, 0
+    for _, it in ipairs(list) do
+        local p = tonumber(it.pages) or 300
+        minp, maxp = min(minp, p), max(maxp, p)
+    end
+    local function weight(it)
+        local p = tonumber(it.pages) or 300
+        if maxp <= minp then return 1 end
+        return 0.7 + 1.5 * (p - minp) / (maxp - minp)
+    end
+    local sum_w = 0
+    for _, it in ipairs(list) do sum_w = sum_w + weight(it) end
+    local plank = max(4, px(12))
+    local gap = max(1, px(3))
+    local row_gap = px(28)
+    local end_w = px(16)
+    local usable = inner - 2 * end_w - px(20)
+    -- spines no fatter than a real one; as many shelves as it takes
+    local avail_h = bottom - top
+    local unit = min(px(40), (usable - #list * gap) / sum_w)
+    local shelves = 1
+    while shelves < 6 do
+        local u = (usable * shelves - #list * gap) / sum_w
+        local rh = (avail_h - (shelves - 1) * row_gap) / shelves - plank
+        if min(px(40), u) <= rh * 0.2 and u >= px(9) then unit = min(px(40), u) break end
+        if u < px(9) then shelves = shelves + 1 else unit = min(px(40), u) break end
+    end
+    local row_h = min(px(400), floor((avail_h - (shelves - 1) * row_gap) / shelves) - plank)
+    local block_h = shelves * (row_h + plank) + (shelves - 1) * row_gap
+    local y_start = top + max(0, floor((avail_h - block_h) / 2))
+    -- lay the spines out row by row first, to centre each row
+    local rows = { {} }
+    local widths = { 0 }
+    for _, it in ipairs(list) do
+        local sw = max(px(8), floor(unit * weight(it)))
+        if widths[#rows] + sw > usable and #rows[#rows] > 0 then
+            if #rows >= shelves then break end
+            rows[#rows + 1] = {}; widths[#rows] = 0
+        end
+        table.insert(rows[#rows], { it = it, w = sw })
+        widths[#rows] = widths[#rows] + sw + gap
+    end
+    local seed = 11
+    local files = {}
+    for ri, rw in ipairs(rows) do
+        local base = y_start + (ri - 1) * (row_h + plank + row_gap) + row_h
+        local x = pad + floor((inner - widths[ri]) / 2)
+        -- bookends either side
+        local function bookend(bx, flip)
+            local eh = floor(row_h * 0.55)
+            c:rect(bx, base - eh, end_w, eh, A.mix(tone.fg, tone.bg, 0.15))
+            c:rect(flip and (bx - px(10)) or bx, base - max(3, px(6)), end_w + px(10), max(3, px(6)), A.mix(tone.fg, tone.bg, 0.15))
+        end
+        bookend(x - end_w - px(6), false)
+        for _, sp in ipairs(rw) do
+            local it, sw = sp.it, sp.w
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            local sh = floor(row_h * (0.7 + (seed % 30) / 100))
+            local col = colourOf(it, seed % 97)
+            c:rrect(x, base - sh, sw, sh, L.sq and 0 or min(px(4), floor(sw / 5)), col, tone.bg)
+            local band = A.mix(col, tone.fg, 0.4)
+            if sw >= px(10) then
+                c:rect(x, base - sh + floor(sh * 0.1), sw, max(1, px(3)), band)
+                c:rect(x, base - sh + floor(sh * 0.1) + px(7), sw, max(1, px(2)), band)
+                c:rect(x, base - floor(sh * 0.12), sw, max(1, px(3)), band)
+            end
+            files[#files + 1] = it
+            c:region("spine:" .. #files, x, base - sh, sw + gap, sh)
+            x = x + sw + gap
+        end
+        bookend(x + px(6), true)
+        c:rrect(pad - px(6), base, inner + px(12), plank, L.sq and 0 or px(3), A.mix(tone.fg, tone.bg, 0.25), tone.bg)
+    end
+    r.shelf_files = files
+    -- the facts: longest, shortest, average
+    if #facts > 0 then
+        local fy = L.bottom - facts_h
+        local fw = inner / #facts
+        for i, f in ipairs(facts) do
+            local fx = pad + floor((i - 1) * fw)
+            local t1 = c:text(f[1], fpx(18), { bold = true, caps = true, color = tone.accent })
+            local t2 = c:text(f[2] or "", fpx(24), { bold = true, color = tone.fg, max_w = fw - px(16) })
+            c:put(t1, fx, fy)
+            c:put(t2, fx, fy + t1.h)
+            if f[3] then
+                local t3 = c:text(f[3], fpx(19), { color = tone.muted, max_w = fw - px(16) })
+                c:put(t3, fx, fy + t1.h + t2.h)
+            end
+        end
+    end
+end
+
+-- Pace: a race. Each book you spent real time in runs in its own lane, as
+-- far along as its pages an hour; the finish flag at the end. Then your
+-- typical sitting, and all of them by length.
+RECAP_DRAW.pace = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local all = (r.more or {}).all or {}
+    local rated = {}
+    local pg, sc = 0, 0
+    for _, b in ipairs(all) do
+        if (b.secs or 0) >= 1800 and (b.pages or 0) >= 20 then
+            rated[#rated + 1] = { b = b, pph = b.pages / (b.secs / 3600) }
+            pg, sc = pg + b.pages, sc + b.secs
+        end
+    end
+    local avg = sc > 0 and floor(pg / (sc / 3600) + 0.5) or nil
+    local top = headline(c, L, T("Your pace"), avg and A.tr(T("%1 pages an hour"), avg) or T("Your pace"), L.top)
+    local med, n_sit = median(r.sittings)
+    local sit_h = med and px(L.narrow and 200 or 250) or 0
+    local avail = L.bottom - top - sit_h - (sit_h > 0 and px(40) or 0)
+    -- the runners: the books you spent most time in (up to eight), the
+    -- fastest on top
+    local runners = {}
+    for i = 1, #rated do runners[i] = rated[i] end
+    table.sort(runners, function(a, b) return a.b.secs > b.b.secs end)
+    local lanes = min(8, floor(avail / px(52)))
+    while #runners > max(0, lanes) do table.remove(runners) end
+    table.sort(runners, function(a, b) return a.pph > b.pph end)
+    local n = #runners
+    local t_title = c:text("X", fpx(18), { bold = true })
+    local lane_h = min(px(110), floor(avail / max(1, n)))
+    if n > 0 and lane_h >= px(46) then
+        local maxp = runners[1].pph * 1.08
+        local flag_w = px(26)
+        local track_x = pad
+        local track_w = inner - flag_w - px(10)
+        local book_w = min(px(110), floor(track_w * 0.16))
+        local book_h = max(px(14), min(px(28), floor((lane_h - t_title.h - px(10)) * 0.6)))
+        for i, e in ipairs(runners) do
+            local y = top + (i - 1) * lane_h
+            -- the lane: alternate stripes, a dashed line along it
+            if i % 2 == 1 then c:rect(track_x, y, track_w, lane_h, tone.soft or A.mix(tone.bg, tone.track, 0.5)) end
+            local ly = y + lane_h - px(6)
+            for dx = 0, track_w - px(12), px(24) do c:rect(track_x + dx, ly, px(12), max(1, px(2)), tone.track) end
+            -- the book, as far along as its speed
+            local f = e.pph / maxp
+            local bx = track_x + floor((track_w - book_w) * f)
+            local by = ly - px(4) - book_h
+            local col = i == 1 and tone.accent or (i == n and tone.accent2 or A.mix(tone.bg, tone.fg, tone.dark and 0.55 or 0.5))
+            -- speed lines behind it
+            for k = 1, 3 do
+                local lw = floor(book_w * (0.5 - k * 0.1))
+                if bx - px(10) - lw > track_x then
+                    c:rect(bx - px(8) - lw, by + floor(book_h * k / 4), lw, max(1, px(2)), A.mix(col, tone.bg, 0.4))
+                end
+            end
+            flatBook(c, L, bx, by, book_w, book_h, col)
+            -- its name at the lane's start, its speed past the book
+            local t_n = c:text(e.b.title or "?", fpx(18), { bold = true, color = tone.fg, max_w = max(px(60), bx - track_x - px(16)) })
+            if bx - track_x > px(80) then c:put(t_n, track_x + px(8), y + px(6)) end
+            local t_v = c:text(tostring(floor(e.pph + 0.5)), fpx(24), { bold = true, color = i == 1 and tone.accent or tone.fg })
+            local vx = bx + book_w + px(10)
+            if vx + t_v.w > track_x + track_w then vx = bx - px(10) - t_v.w end
+            c:put(t_v, vx, by + book_h / 2, "l", "mid")
+            if bx - track_x <= px(80) then
+                c:put(t_n, vx + t_v.w + px(10), by + book_h / 2, "l", "mid")
+            end
+            if e.b.fp then c:region("rbook:" .. i, track_x, y, track_w, lane_h) end
+        end
+        -- the finish: a chequered flag down the side
+        local fx = track_x + track_w + px(10)
+        local sq = floor(flag_w / 2)
+        local rows = floor(n * lane_h / sq)
+        for k = 0, rows - 1 do
+            for j = 0, 1 do
+                c:rect(fx + j * sq, top + k * sq, sq, sq, ((k + j) % 2 == 0) and tone.fg or tone.bg)
+            end
+        end
+        r.race = runners
+    end
+    -- how long you sit: the typical sitting, and all of them in five lengths
+    if med then
+        local y = L.bottom - sit_h
+        c:rect(pad, y - px(20), inner, max(1, px(2)), tone.track)
+        local t_l = c:label(T("A typical sitting"), fpx(20), pad, y, { bold = true, caps = true, color = tone.muted })
+        local t_v = c:text(hoursText(med), fpx(52), { bold = true, color = tone.accent })
+        c:put(t_v, pad, y + t_l.h + px(4))
+        local t_s = c:text(A.tr(T("of %1 sittings"), A.thousands(n_sit)), fpx(20), { color = tone.muted })
+        c:put(t_s, pad, y + t_l.h + px(4) + t_v.h)
+        local buckets = { { 0, 900, T("< 15 m") }, { 900, 1800, T("15\xE2\x80\x9330 m") }, { 1800, 3600, T("30\xE2\x80\x9360 m") },
+            { 3600, 7200, T("1\xE2\x80\x932 h") }, { 7200, math.huge, T("2 h +") } }
+        local counts = { 0, 0, 0, 0, 0 }
+        for _, v in ipairs(r.sittings or {}) do
+            if v >= 60 then
+                for i, bk in ipairs(buckets) do if v >= bk[1] and v < bk[2] then counts[i] = counts[i] + 1 break end end
+            end
+        end
+        local maxc = 0
+        for i = 1, 5 do maxc = max(maxc, counts[i]) end
+        local hx = pad + max(t_v.w, t_s.w, t_l.w) + px(40)
+        local hw = pad + inner - hx
+        local t_b = c:text("X", fpx(16), { bold = true })
+        local base_y = L.bottom - t_b.h - px(6)
+        local slot = hw / 5
+        -- each length as a pile of books, one book for every few sittings
+        local per = max(1, math.ceil(maxc / 9))
+        local bh = max(px(6), floor((base_y - y - px(10)) / 9))
+        for i = 1, 5 do
+            local cx = hx + floor((i - 0.5) * slot)
+            local is_med = med >= buckets[i][1] and med < buckets[i][2]
+            local nb = counts[i] > 0 and max(1, floor(counts[i] / per + 0.5)) or 0
+            local thick = {}
+            for k = 1, nb do thick[k] = bh end
+            if nb > 0 then
+                pile(c, L, cx, base_y, floor(slot * 0.8), thick, i * 5, is_med and tone.accent or nil)
+            else
+                c:rect(cx - floor(slot * 0.3), base_y - px(2), floor(slot * 0.6), px(2), tone.track)
+            end
+            local t_x = c:text(buckets[i][3], fpx(16), { bold = true, color = is_med and tone.accent or tone.muted, max_w = slot })
+            c:put(t_x, cx, base_y + px(4), "c")
+        end
+    end
+end
+
+-- Milestones: the year as a line of moments
+RECAP_DRAW.milestones = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local y0 = r.year
+    local events = {}
+    local function add(m, d, prio, text, sub, icon)
+        events[#events + 1] = { k = m * 100 + d, m = m, d = d, prio = prio, text = text, sub = sub, icon = icon }
+    end
+    -- the books: the first, and the 10th, 25th, 50th, 100th
+    local fin = {}
+    for _, it in ipairs(r.finished or {}) do fin[#fin + 1] = it end
+    table.sort(fin, function(a, b) return ((a.month or 0) * 100 + (a.day or 0)) < ((b.month or 0) * 100 + (b.day or 0)) end)
+    if fin[1] then add(fin[1].month, fin[1].day or 1, 1, T("First book of the year"), fin[1].title, "\xEF\x80\xAD") end
+    for _, n in ipairs({ 10, 25, 50, 75, 100, 150, 200 }) do
+        if fin[n] then add(fin[n].month, fin[n].day or 1, n >= 25 and 1 or 2, A.tr(T("Book number %1"), n), fin[n].title, "\xEF\x80\xAD") end
+    end
+    -- the goal
+    local goal = (r.year == tonumber(os.date("%Y"))) and tonumber((D.yearGoal())) or nil
+    if goal and goal > 0 and fin[goal] then
+        add(fin[goal].month, fin[goal].day or 1, 0, T("Goal reached"), A.plural(goal, "book", "books"), "\xEF\x82\x91")
+    end
+    -- the pages and the hours, as they added up
+    local keys = {}
+    for k in pairs(r.days or {}) do keys[#keys + 1] = k end
+    table.sort(keys)
+    local pages, secs = 0, 0
+    local page_marks = { 1000, 5000, 10000, 20000, 30000, 50000 }
+    local hour_marks = { 10, 50, 100, 200, 300, 500 }
+    local pi, hi = 1, 1
+    for _, k in ipairs(keys) do
+        local v = r.days[k]
+        pages, secs = pages + v.pages, secs + v.secs
+        local m, d = tonumber(k:sub(6, 7)), tonumber(k:sub(9, 10))
+        while page_marks[pi] and pages >= page_marks[pi] do
+            add(m, d, page_marks[pi] >= 10000 and 1 or 2, A.tr(T("%1 pages read"), A.thousands(page_marks[pi])), nil, "\xEF\x80\xAD")
+            pi = pi + 1
+        end
+        while hour_marks[hi] and secs >= hour_marks[hi] * 3600 do
+            add(m, d, hour_marks[hi] >= 100 and 1 or 2, A.tr(T("%1 hours of reading"), hour_marks[hi]), nil, "\xEF\x80\x97")
+            hi = hi + 1
+        end
+    end
+    -- the streak and the biggest day
+    if (r.streak or 0) > 2 and r.streak_end then
+        local ey, em, ed = r.streak_end:match("^(%d+)-(%d+)-(%d+)$")
+        local t_end = os.time{ year = tonumber(ey), month = tonumber(em), day = tonumber(ed), hour = 12 }
+        local sy, sm, sd = tostring(r.streak_start or ""):match("^(%d+)-(%d+)-(%d+)$")
+        local st = sy and { year = tonumber(sy), month = tonumber(sm), day = tonumber(sd) }
+            or os.date("*t", t_end - (r.streak - 1) * 86400)
+        if st.year == y0 then
+            add(st.month, st.day, 1, A.tr(T("A %1-day streak begins"), r.streak), A.tr(T("until %1"), shortDate(tonumber(ey), tonumber(em), tonumber(ed))), "\xEF\x81\xAD")
+        end
+    end
+    if r.best_day then
+        local _, bm, bd = r.best_day.ymd:match("^(%d+)-(%d+)-(%d+)$")
+        add(tonumber(bm), tonumber(bd), 1, T("Your biggest day"), hoursText(r.best_day.secs) .. "  \xC2\xB7  " .. A.plural(r.best_day.pages, "page", "pages"), "\xEF\x81\xB3")
+    end
+    local top = headline(c, L, T("Milestones"), T("Your year, moment by moment"), L.top)
+    -- as many as fit: the smaller ones go first
+    local t_a = c:text("X", fpx(24), { bold = true })
+    local t_b = c:text("X", fpx(19))
+    local row_h = t_a.h + t_b.h + px(10)
+    local fit = max(1, floor((L.bottom - top) / row_h))
+    table.sort(events, function(a, b)
+        if a.prio ~= b.prio then return a.prio < b.prio end
+        return a.k < b.k
+    end)
+    while #events > fit do table.remove(events) end
+    table.sort(events, function(a, b) return a.k < b.k end)
+    row_h = min(floor((L.bottom - top) / max(1, #events)), px(130))
+    local date_w = px(130)
+    local lx = pad + date_w + px(20)
+    local dot = px(26)
+    if #events > 0 then
+        c:rect(lx - max(1, px(2)), top + row_h / 2, max(2, px(4)), (#events - 1) * row_h, tone.track)
+    end
+    for i, e in ipairs(events) do
+        local y = top + (i - 1) * row_h
+        local cy = y + row_h / 2
+        local t_d = c:text(shortDate(y0, e.m, e.d), fpx(22), { bold = true, color = tone.muted, max_w = date_w })
+        c:put(t_d, lx - px(20) - dot / 2, cy, "r", "mid")
+        local major = e.prio <= 1
+        local look = recapLook()
+        local tok = packToken()
+        if tok then
+            -- the style's own thing: in the accent for the big moments
+            drawToken(tok, c, lx, cy, dot * 1.25, major and tone.accent or A.mix(tone.bg, tone.fg, 0.35), tone, false)
+        elseif look == "cute" then
+            -- hearts: full for the big moments, outlined for the others
+            local fill, line = cozyHeart(tone)
+            c:heart(lx, cy, dot * 1.2, dot * 1.1, { outer = major and 1 or 0, line = line, fill = fill, track = tone.bg, t = max(1, px(2)) })
+        elseif look == "cyber" or look == "academia" then
+            -- a diamond: filled, or an outline
+            local d2 = floor(dot * 0.62)
+            local pts = { lx, cy - d2, lx + d2, cy, lx, cy + d2, lx - d2, cy, lx, cy - d2 }
+            if major then
+                for k = 0, d2 do c:rect(lx - (d2 - k), cy - k, 2 * (d2 - k) + 1, 1, tone.accent); c:rect(lx - (d2 - k), cy + k, 2 * (d2 - k) + 1, 1, tone.accent) end
+            else
+                c:rect(lx - d2 + 2, cy - 1, 2 * d2 - 3, 3, tone.bg)
+                c:polyline(pts, max(2, px(3)), tone.fg)
+            end
+        else
+            c:disc(lx, cy, dot / 2, major and tone.accent or tone.bg)
+            if not major then c:frame(lx - dot / 2, cy - dot / 2, dot, dot, dot / 2, max(2, px(3)), tone.fg, tone.bg) end
+        end
+        if e.icon and major and not recapLook() and not tok then
+            local t_i = c:text(e.icon, max(L.minFont, floor(dot * 0.5)), { symbol = true, color = inkOn(tone.accent, tone) })
+            c:put(t_i, lx, cy, "c", "mid")
+        end
+        local tx = lx + dot / 2 + px(20)
+        local tw = pad + inner - tx
+        local t1 = c:text(e.text, fpx(24), { bold = true, color = tone.fg, max_w = tw })
+        local t2 = e.sub and c:text(e.sub, fpx(19), { color = tone.muted, max_w = tw }) or nil
+        local bh = t1.h + (t2 and t2.h or 0)
+        c:put(t1, tx, cy - bh / 2)
+        if t2 then c:put(t2, tx, cy - bh / 2 + t1.h) end
+    end
+end
+
+-- Last year: the same figures side by side, with what changed
+RECAP_DRAW.compare = function(c, L, r)
+    local px, fpx, tone, pad, inner = L.px, L.fpx, L.tone, L.pad, L.inner
+    local p = r.prev
+    local now = os.date("*t")
+    local current = r.year == now.year
+    -- last year up to this day, for a year still going
+    local cut = current and (now.month * 100 + now.day) or 1232
+    local function upto(rr, limit)
+        local v = { books = 0, secs = 0, pages = 0, days = 0 }
+        for _, it in ipairs(rr.finished or {}) do
+            if (it.month or 0) * 100 + (it.day or 0) <= limit then v.books = v.books + 1 end
+        end
+        for k, d in pairs(rr.days or {}) do
+            if tonumber(k:sub(6, 7)) * 100 + tonumber(k:sub(9, 10)) <= limit then
+                v.secs, v.pages = v.secs + d.secs, v.pages + d.pages
+                if d.secs > 0 or d.pages > 0 then v.days = v.days + 1 end
+            end
+        end
+        return v
+    end
+    local a, b = upto(r, 1232), upto(p, cut)
+    if not current then a = { books = r.books, secs = r.secs, pages = r.pages, days = r.days_read } end
+    local ma, mb = median(r.sittings), median(p.sittings)
+    local rows = {
+        { T("Books"), a.books, b.books, A.thousands },
+        { T("Hours"), a.secs / 3600, b.secs / 3600, function(v) return A.thousands(floor(v + 0.5)) end },
+        { T("Pages"), a.pages, b.pages, A.thousands },
+        { T("Reading days"), a.days, b.days, A.thousands },
+    }
+    if not current then rows[#rows + 1] = { T("Longest streak"), r.streak or 0, p.streak or 0, function(v) return A.plural(v, "day", "days") end } end
+    if ma and mb then rows[#rows + 1] = { T("Typical sitting"), ma, mb, hoursText } end
+    local up = a.secs >= b.secs
+    local head = up and T("You read more than last year") or T("A quieter year than the last")
+    local kick = current and A.tr(T("%1 so far, and %2 by this date"), r.year, p.year) or A.tr(T("%1 and %2"), r.year, p.year)
+    local top = headline(c, L, kick, head, L.top)
+    -- the key: this year in the accent, last year muted
+    local sw = px(18)
+    local t_k1 = c:text(tostring(r.year), fpx(20), { bold = true, color = tone.fg })
+    local t_k2 = c:text(tostring(p.year), fpx(20), { bold = true, color = tone.muted })
+    c:rrect(pad, top + floor((t_k1.h - sw) / 2), sw, sw, L.sq and 0 or sw / 4, tone.accent, tone.bg)
+    c:put(t_k1, pad + sw + px(8), top)
+    local kx = pad + sw + px(8) + t_k1.w + px(30)
+    c:rrect(kx, top + floor((t_k1.h - sw) / 2), sw, sw, L.sq and 0 or sw / 4, A.mix(tone.bg, tone.fg, 0.35), tone.bg)
+    c:put(t_k2, kx + sw + px(8), top)
+    top = top + t_k1.h + px(26)
+    -- the books as two piles, this year's and last year's, side by side
+    local maxn = max(a.books, b.books, 1)
+    local pile_h = min(px(380), floor((L.bottom - top) * (L.narrow and 0.26 or 0.34)))
+    local t_yr = c:text("2000", fpx(22), { bold = true })
+    local t_big = c:text("0", fpx(44), { bold = true })
+    local base = top + pile_h + t_big.h + px(10)
+    local book_t = max(px(4), min(px(30), floor(pile_h / maxn)))
+    local per = 1
+    if pile_h / maxn < px(6) then per = math.ceil(maxn * px(6) / pile_h); book_t = px(6) end
+    local pw = min(px(260), floor(inner * 0.32))
+    for k, v in ipairs({ { a.books, r.year, true }, { b.books, p.year, false } }) do
+        local cx = pad + floor(inner * (k == 1 and 0.28 or 0.72))
+        local nb = v[1] > 0 and max(1, math.ceil(v[1] / per)) or 0
+        local thick = {}
+        for i = 1, nb do thick[i] = book_t end
+        local topy = nb > 0 and pile(c, L, cx, base, pw, thick, k * 31, (not v[3]) and A.mix(tone.bg, tone.fg, 0.35) or nil) or base
+        local t_n = c:text(A.thousands(v[1]), fpx(44), { bold = true, color = v[3] and tone.accent or tone.muted })
+        c:put(t_n, cx, topy - px(8), "c", "base")
+        local t_y = c:text(tostring(v[2]), fpx(22), { bold = true, color = v[3] and tone.fg or tone.muted })
+        c:put(t_y, cx, base + px(16), "c")
+    end
+    c:rrect(pad - px(6), base, inner + px(12), max(4, px(10)), L.sq and 0 or px(3), A.mix(tone.fg, tone.bg, 0.25), tone.bg)
+    if per > 1 then
+        local t_per = c:text(A.tr(T("each book here is %1 books"), per), fpx(17), { color = tone.muted })
+        c:put(t_per, L.w / 2, base + px(16) + t_yr.h, "c")
+    end
+    top = base + px(16) + t_yr.h + px(30)
+    -- (the books' figures are the piles; the table goes on from hours)
+    table.remove(rows, 1)
+    -- the rest as a table: this year big, last year beside it, the change
+    local t_probe = c:text("0", fpx(30), { bold = true })
+    local rh = min(px(90), max(t_probe.h + px(12), floor((L.bottom - top) / #rows)))
+    for i, row in ipairs(rows) do
+        local y = top + (i - 1) * rh
+        if y + t_probe.h > L.bottom then break end
+        local va, vb, fmt = row[2], row[3], row[4]
+        if i > 1 then c:rect(pad, y - px(8), inner, max(1, px(2)), tone.track) end
+        local cy = y + floor((rh - px(16)) / 2)
+        local t_n = c:text(row[1], fpx(20), { bold = true, caps = true, color = tone.muted, max_w = floor(inner * 0.34) })
+        c:put(t_n, pad, cy, "l", "mid")
+        local t_a = c:text(fmt(va), fpx(30), { bold = true, color = tone.fg })
+        local ax = pad + floor(inner * 0.36)
+        c:put(t_a, ax, cy, "l", "mid")
+        local t_b = c:text(A.tr(T("vs %1"), fmt(vb)), fpx(20), { color = tone.muted })
+        c:put(t_b, ax + t_a.w + px(12), cy, "l", "mid")
+        local chip
+        if vb > 0 then
+            local pct = floor((va - vb) / vb * 100 + 0.5)
+            chip = (pct >= 0 and "\xE2\x96\xB2 " or "\xE2\x96\xBC ") .. math.abs(pct) .. "%"
+        elseif va > 0 then
+            chip = T("new")
+        end
+        if chip then
+            local better = va >= vb
+            local t_c = c:text(chip, fpx(22), { bold = true, color = better and inkOn(tone.accent, tone) or tone.fg })
+            local cw = t_c.w + px(24)
+            local ch = t_c.h + px(8)
+            local cx = pad + inner - cw
+            if better then c:rrect(cx, cy - ch / 2, cw, ch, L.sq and 0 or ch / 2, tone.accent, tone.bg)
+            else c:frame(cx, cy - ch / 2, cw, ch, L.sq and 0 or ch / 2, max(2, px(3)), tone.fg, tone.bg) end
+            c:put(t_c, cx + cw / 2, cy, "c", "mid")
+        end
+    end
+end
+
+-- The dots and arrows at the bottom
+local function recapNav(c, L, page, n)
+    local px, fpx, tone, pad = L.px, L.fpx, L.tone, L.pad
+    local h = L.nav_h
+    local y = L.h - h
+    local cy = y + h / 2
+    -- the buttons: wide pills with a drawn chevron; Next filled in the
+    -- accent (Cute's pink, a neon panel in Cyber), Back outlined
+    local bh = min(px(84), h - px(12))
+    local bw = floor(bh * 1.7)
+    local look = recapLook()
+    local function button(x, dir, on, id, filled)
+        local by = floor(cy - bh / 2)
+        local accent = tone.accent
+        if look == "cute" then accent = (cozyHeart(tone)) end
+        local fg
+        if not on then
+            c:frame(x, by, bw, bh, L.sq and 0 or bh / 2, max(2, px(3)), tone.track, tone.bg)
+            fg = tone.track
+        elseif look == "cyber" then
+            cyberPanel(c, L, x, by, bw, bh, filled and accent or tone.fg)
+            fg = filled and accent or tone.fg
+        elseif filled then
+            c:rrect(x, by, bw, bh, L.sq and 0 or bh / 2, accent, tone.bg)
+            fg = inkOn(accent, tone)
+        else
+            c:frame(x, by, bw, bh, L.sq and 0 or bh / 2, max(3, px(4)), tone.fg, tone.bg)
+            fg = tone.fg
+        end
+        -- the chevron, drawn: two strokes meeting at the point
+        local r = floor(bh * 0.2)
+        local mx = x + bw / 2 + dir * r * 0.25
+        c:polyline({ mx - dir * r * 0.55, cy - r, mx + dir * r * 0.45, cy, mx - dir * r * 0.55, cy + r }, max(3, px(6)), fg)
+        if on then c:region(id, x, by, bw, bh, px(14)) end
+    end
+    button(pad, -1, page > 1, "pg_prev", false)
+    button(L.w - pad - bw, 1, page < n, "pg_next", true)
+    local d = px(14)
+    local pill = px(46)
+    local gap = px(12)
+    local total = (n - 1) * (d + gap) + pill
+    local x = L.w / 2 - total / 2
+    for i = 1, n do
+        local cute = recapLook() == "cute"
+        local tok = packToken()
+        local wdt = (i == page) and ((cute or tok) and d * 2 or pill) or d
+        if tok and i == page then
+            drawToken(tok, c, x + wdt / 2, cy, wdt * 1.1, tone.accent, tone, false)
+        elseif cute and i == page then
+            local fill, line = cozyHeart(tone)
+            c:heart(x + wdt / 2, cy, wdt, wdt * 0.92, { outer = 1, line = line, fill = fill, track = fill, t = max(1, px(2)) })
+        else
+            c:rrect(x, cy - d / 2, wdt, d, d / 2, (i == page) and tone.fg or tone.track, tone.bg)
+        end
+        c:region("pg:" .. i, x - gap / 2, cy - bh / 2, wdt + gap, bh)
+        x = x + wdt + gap
+    end
+end
+
+A._recap = { pages = recapPages, draw = RECAP_DRAW, nav = recapNav }
+
+function P.recap.build(env)
+    local w, h, tone = env.w, env.h, env.tone
+    local narrow = w / h < 0.68
+    local s = narrow and min(w / 620, h / 1085) or min(w / 900, h / 1170)
+    local px, fpx = scaler(s, env.ts)
+    local c = card(env, s)
+    local year, current, base = recapYear(env)
+    local r
+    -- nothing is gathered until you ask: the first look at a year reads a
+    -- lot, so the card waits for a tap on its button (once a session)
+    local started = env.sample or A.state.recap_started
+    if env.sample then
+        r = sampleRecap()
+        year, current, base = r.year, true, r.year
+    elseif started then
+        r = D.recap(env.refresh, year)
+    end
+    local pad = px(40)
+    local inner = w - 2 * pad
+    local sq = tone.square
+
+    -- ── header: the kicker, the year in big figures, the arrows ──
+    local y0 = px(30)
+    local t_kick = c:label(T("Year in review"), fpx(22), pad, y0, { bold = true, caps = true, color = tone.accent })
+    local big = fpx(narrow and 72 or 84)
+    local t_year = c:text(tostring(year), big, { bold = true, color = tone.fg })
+    local year_y = y0 + t_kick.h - floor(big * 0.08)
+    c:put(t_year, pad - floor(big * 0.04), year_y)
+    -- "so far" beside a year still going
+    if current then
+        local t_sf = c:text(T("so far"), fpx(24), { bold = true, color = tone.muted })
+        c:put(t_sf, pad + t_year.w + px(14), year_y + t_year.base, "l", "base")
+    end
+    -- the arrows: round buttons, the later one only when there is one
+    local bsz = px(64)
+    local by = year_y + floor((t_year.h - bsz) / 2)
+    local function arrow(x, glyph, on, id)
+        local col = on and tone.fg or tone.track
+        if sq then c:frame(x, by, bsz, bsz, 0, max(2, px(3)), col, tone.bg)
+        else c:frame(x, by, bsz, bsz, bsz / 2, max(2, px(3)), col, tone.bg) end
+        local t = c:text(glyph, fpx(30), { bold = true, color = col })
+        c:put(t, x + bsz / 2, by + bsz / 2, "c", "mid")
+        if on then c:region(id, x, by, bsz, bsz, px(10)) end
+    end
+    local can_back = year > base - RECAP_BACK
+    arrow(w - pad - bsz, "\xE2\x80\xBA", year < base, "next")
+    arrow(w - pad - 2 * bsz - px(16), "\xE2\x80\xB9", can_back, "prev")
+    local top = year_y + t_year.h + px(10)
+
+    if not started then
+        local t1 = c:textbox(A.tr(T("Your %1 in reading is ready to unwrap"), year), fpx(narrow and 34 or 40), inner, 3,
+            { bold = true, color = tone.fg, align = "center" })
+        local t2 = c:textbox(T("It gathers your whole year when you start, which can take a little while the first time."),
+            fpx(22), inner - px(40), 3, { color = tone.muted, align = "center" })
+        local t_b = c:text(T("Start my year in review"), fpx(28), { bold = true, color = inkOn(tone.accent, tone) })
+        local bw, bh = t_b.w + px(80), t_b.h + px(40)
+        local block = t1.h + px(24) + t2.h + px(40) + bh
+        local y = top + max(px(20), floor((h - top - block) / 2))
+        c:put(t1, pad + floor((inner - t1.w) / 2), y)
+        y = y + t1.h + px(24)
+        c:put(t2, floor((w - t2.w) / 2), y)
+        y = y + t2.h + px(40)
+        local bx = floor((w - bw) / 2)
+        local look = recapLook()
+        if look == "cyber" then cyberPanel(c, { px = px, tone = tone }, bx, y, bw, bh, tone.accent)
+        else c:rrect(bx, y, bw, bh, sq and 0 or bh / 2, tone.accent, tone.bg) end
+        local ink = look == "cyber" and tone.accent or inkOn(tone.accent, tone)
+        t_b = c:text(T("Start my year in review"), fpx(28), { bold = true, color = ink })
+        c:put(t_b, w / 2, y + bh / 2, "c", "mid")
+        c:region("start", bx, y, bw, bh, px(16))
+        return c
+    end
+    if r == false then
+        local t1 = c:text(T("No reading statistics"), fpx(30), { bold = true, color = tone.fg, max_w = inner })
+        c:put(t1, w / 2, top + (h - top) / 2 - t1.h, "c")
+        local t2 = c:textbox(T("Turn on KOReader's Reading statistics plugin."), fpx(22), inner, 2, { color = tone.muted, align = "center" })
+        c:put(t2, (w - t2.w) / 2, top + (h - top) / 2 + px(6))
+        return c
+    end
+    if not r then
+        -- the loading screen: what it is reading now, a step of how many, and
+        -- a bar that fills as the steps are done
+        local t1 = c:text(T("Gathering your year\xE2\x80\xA6"), fpx(narrow and 34 or 40), { bold = true, color = tone.fg, max_w = inner })
+        local t3 = c:textbox(T("This takes a few seconds. Your year shows here when it's ready."),
+            fpx(22), inner - px(40), 3, { color = tone.muted, align = "center" })
+        local block = t1.h + px(26) + t3.h
+        local y = top + max(px(20), floor((h - top - block) / 2))
+        c:put(t1, w / 2, y, "c")
+        y = y + t1.h + px(26)
+        c:put(t3, floor((w - t3.w) / 2), y)
+        return c
+    end
+    if r.books == 0 and r.secs == 0 then
+        local t1 = c:text(T("Nothing read in ") .. year, fpx(30), { bold = true, color = tone.fg, max_w = inner })
+        c:put(t1, w / 2, top + (h - top) / 2 - t1.h, "c")
+        local t2 = c:textbox(T("Step back a year with the arrows."), fpx(22), inner, 2, { color = tone.muted, align = "center" })
+        if can_back then c:put(t2, (w - t2.w) / 2, top + (h - top) / 2 + px(6)) end
+        return c
+    end
+
+    -- a thin rule under the header
+    c:rect(pad, top, inner, max(1, px(2)), tone.track)
+    top = top + px(22)
+
+    -- last year, for the page that compares (read in the background)
+    -- (only once you turn past the overview: the overview opens without it)
+    local turned = (tonumber(A.state[(env.name or "recap") .. "_page"]) or 1) > 1
+    if not env.sample and not r.prev and turned and year > base - RECAP_BACK - 1 then
+        local prev = D.recap(env.refresh, year - 1, true)
+        if prev then r.prev = prev end
+    end
+    -- the pages: this overview, then where the time went
+    local pages = recapPages(r)
+    local pkey = (env.name or "recap") .. "_page"
+    local page = A.clamp(floor(tonumber(A.state[pkey]) or 1), 1, #pages)
+    local nav_h = #pages > 1 and px(104) or 0
+    local L = { px = px, fpx = fpx, tone = tone, pad = pad, inner = inner, w = w, h = h, sq = sq,
+        narrow = narrow, top = top, bottom = h - nav_h - px(14), nav_h = nav_h, minFont = minFont() }
+    if #pages > 1 then recapNav(c, L, page, #pages) end
+    if not env.sample then
+        A.state[(env.name or "recap") .. "_r"] = r
+        A.state[(env.name or "recap") .. "_pages"] = pages
+    end
+    if pages[page] ~= "overview" then
+        local ok, err = pcall(RECAP_DRAW[pages[page]], c, L, r)
+        if not ok then A.log("Year in review page", pages[page], err) end
+        return c
+    end
+
+    -- ── the big figures ──
+    local figs = {
+        { v = A.thousands(r.books), l = r.books == 1 and T("book") or T("books"), col = tone.accent },
+        { v = A.thousands(floor(r.secs / 3600 + 0.5)), l = T("hours"), col = tone.accent2 },
+        { v = A.thousands(r.pages), l = T("pages"), col = tone.fg },
+        { v = A.thousands(r.days_read), l = T("reading days"), col = tone.series and tone.series[3] or tone.fg },
+    }
+    local cols = narrow and 2 or 4
+    local fig_rows = ceil(#figs / cols)
+    local cw = inner / cols
+    local fig_size = fpx(narrow and 54 or 56)
+    local stripe = max(3, px(8))
+    local t_probe = c:text("0", fig_size, { bold = true })
+    local t_lprobe = c:text("x", fpx(21), { bold = true })
+    local row_h = t_probe.h + t_lprobe.h + px(12)
+    for i, f in ipairs(figs) do
+        local col_i, row_i = (i - 1) % cols, floor((i - 1) / cols)
+        local x = pad + col_i * cw
+        local y = top + row_i * (row_h + px(10))
+        local room = cw - stripe - px(22)
+        local t_v = c:text(f.v, fig_size, { bold = true, color = tone.fg })
+        if t_v.w > room then t_v = c:text(f.v, max(minFont(), floor(fig_size * room / t_v.w)), { bold = true, color = tone.fg }) end
+        local t_l = c:text(f.l, fpx(21), { bold = true, color = tone.muted, max_w = room })
+        c:rrect(x, y + round(t_v.h * 0.16), stripe, t_v.h + t_l.h - round(t_v.h * 0.3), sq and 0 or stripe / 2, f.col, tone.bg)
+        c:put(t_v, x + stripe + px(16), y)
+        c:put(t_l, x + stripe + px(16), y + t_v.h - round(t_v.h * 0.1))
+        if i == 1 then c:region("books", x, y, cw, row_h) end
+    end
+    top = top + fig_rows * row_h + (fig_rows - 1) * px(10) + px(22)
+
+    -- ── what fits below: covers, the months, the standouts, the quote ──
+    local bottom = h - px(30) - nav_h
+    local facts = recapFacts(r)
+    local tcols = narrow and 2 or 3
+    local gap = px(22)
+    -- a tile's height from its own text: the word, the figure, the line under
+    local t_a = c:text("X", fpx(narrow and 16 or 17), { bold = true, caps = true })
+    local t_b = c:text("X", fpx(28), { bold = true })
+    local t_c = c:text("X", fpx(20))
+    local tile_h = px(12) + t_a.h + px(4) + t_b.h + t_c.h + px(6) + px(14)
+    local max_rows = ceil(#facts / tcols)
+    -- each section: the least it can be drawn in, and what it would like
+    local t_sec = c:text("X", fpx(20), { bold = true, caps = true })
+    local t_mn = c:text("M", fpx(19), { bold = true })
+    local MIN = { covers = t_sec.h + px(10) + px(96), months = t_sec.h + px(14) + t_mn.h + px(8) + px(115), quote = px(150) }
+    local PREF = { covers = t_sec.h + px(10) + px(190), months = t_sec.h + px(14) + t_mn.h + px(8) + px(160), quote = px(170) }
+    local want = { covers = 0, months = 0, quote = 0 }
+    local rows = 0
+    local function used()
+        local t = rows * tile_h
+        for _, k in ipairs({ "covers", "months", "quote" }) do if want[k] > 0 then t = t + want[k] + gap end end
+        return t
+    end
+    local avail = bottom - top
+    -- most wanted first; each goes in only if it still fits at its smallest
+    local order = { "row", "row", "months", "covers", "quote", "row", "row", "row", "row" }
+    for _, k in ipairs(order) do
+        if k == "row" then
+            if rows < max_rows then
+                rows = rows + 1
+                if used() > avail then rows = rows - 1 end
+            end
+        elseif (k ~= "covers" or (#(r.finished or {}) > 0 and #pages == 1)) and (k ~= "quote" or r.quote) then
+            want[k] = MIN[k]
+            if used() > avail then want[k] = 0 end
+        end
+    end
+    -- room to spare: the covers and the months grow towards their best size
+    for _, k in ipairs({ "covers", "quote", "months" }) do
+        if want[k] > 0 then
+            want[k] = want[k] + max(0, min(PREF[k] - MIN[k], avail - used()))
+        end
+    end
+    local sections = rows > 0 and 1 or 0
+    for _, k in ipairs({ "covers", "months", "quote" }) do if want[k] > 0 then sections = sections + 1 end end
+    local between = sections > 1 and min(px(40), floor(max(0, avail - used()) / sections)) or 0
+
+    -- covers: every book finished, in the order finished, overlapping like a
+    -- hand of cards when there are many
+    if want.covers > 0 then
+        local list = r.finished
+        local ch = want.covers - px(34)
+        local cwid = round(ch * 2 / 3)
+        local n = #list
+        local t_lbl = c:label(T("Every book finished"), fpx(20), pad, top, { bold = true, caps = true, color = tone.muted })
+        local cy = top + t_lbl.h + px(10)
+        local step = cwid + px(12)
+        local fit = n
+        if n * step - px(12) > inner then
+            step = max(floor(cwid * 0.28), floor((inner - cwid) / max(1, n - 1)))
+            fit = min(n, floor((inner - cwid) / step) + 1)
+        end
+        local shown_more = n - fit
+        local order = {}
+        for i = 1, n do order[i] = list[i] end
+        table.sort(order, function(a, b)
+            local ka, kb = (a.month or 0) * 100 + (a.day or 0), (b.month or 0) * 100 + (b.day or 0)
+            if ka ~= kb then return ka < kb end
+            return (a.title or "") < (b.title or "")
+        end)
+        local files = {}
+        local last_fit = fit
+        if shown_more > 0 then last_fit = fit - 1 end
+        for i = 1, last_fit do
+            local b = order[i]
+            local x = pad + (i - 1) * step
+            c:cover(b.fp, x, cy, cwid, ch, { title = b.title, edge = tone.fg, border = max(1, px(2)) })
+            files[i] = b.fp
+            c:region("cover:" .. i, x, cy, (i == last_fit) and cwid or step, ch)
+        end
+        if shown_more > 0 then
+            -- the rest as a count where the last cover would be
+            local x = pad + (last_fit) * step
+            c:rrect(x, cy, cwid, ch, sq and 0 or px(10), tone.soft or tone.track)
+            local t_n = c:text("+" .. (shown_more + 1), fpx(40), { bold = true, color = tone.fg })
+            c:put(t_n, x + cwid / 2, cy + ch / 2, "c", "mid")
+            c:region("books", x, cy, cwid, ch)
+        end
+        if not env.sample then A.state[(env.name or "recap") .. "_files"] = files end
+        top = top + want.covers + gap + between
+    end
+
+    -- the months: a bar of hours each, the best in the accent, the quietest
+    -- in the second one, the names under them
+    if want.months > 0 then
+        local t_lbl = c:label(T("Hours each month"), fpx(20), pad, top, { bold = true, caps = true, color = tone.muted })
+        local area_y = top + t_lbl.h + px(14)
+        local t_m = c:text("M", fpx(19), { bold = true })
+        local area_h = want.months - t_lbl.h - px(14) - t_m.h - px(8)
+        local maxv = 0
+        for m = 1, 12 do maxv = max(maxv, r.months[m].secs) end
+        local slot = inner / 12
+        local bw = floor(slot * 0.62)
+        local base_y = area_y + area_h
+        c:rect(pad, base_y, inner, max(1, px(2)), tone.track)
+        local short = true
+        for m = 1, 12 do
+            if c:text(shortMonth(m), fpx(19), { bold = true }).w > slot * 0.95 then short = false break end
+        end
+        for m = 1, 12 do
+            local mo = r.months[m]
+            local x = pad + floor((m - 1) * slot + (slot - bw) / 2)
+            local col = tone.track
+            if m == r.top_month then col = tone.accent
+            elseif m == r.low_month then col = tone.accent2
+            elseif mo.secs > 0 then col = A.mix(tone.bg, tone.fg, tone.dark and 0.55 or 0.45) end
+            local bh = maxv > 0 and floor((area_h - t_m.h - px(6)) * mo.secs / maxv + 0.5) or 0
+            if m <= (r.months_gone or 12) then
+                bh = max(px(4), bh)
+                local extra = recapBar(c, x, base_y - bh, bw, bh, sq and 0 or min(px(8), floor(bw / 3)), col, tone,
+                    { current = m == r.top_month, best = m == r.top_month, i = m, px = px })
+                bh = bh + (extra or 0)
+            end
+            if m == r.top_month then
+                local t_v = c:text(hoursText(mo.secs), fpx(19), { bold = true, color = tone.accent })
+                c:put(t_v, A.clamp(x + bw / 2, pad + t_v.w / 2, pad + inner - t_v.w / 2), base_y - bh - px(6), "c", "base")
+            end
+            local t_ml = c:text(short and shortMonth(m) or monthLetter(m), fpx(19),
+                { bold = true, color = (m == r.top_month or m == r.low_month) and tone.fg or tone.label or tone.muted })
+            c:put(t_ml, x + bw / 2, base_y + px(8), "c")
+            c:region("month:" .. m, pad + floor((m - 1) * slot), area_y, floor(slot), area_h + t_m.h + px(8))
+        end
+        top = top + want.months + gap + between
+    end
+
+    -- the standouts: a tile each, an icon, a word, the figure
+    if rows > 0 then
+        local twid = (inner - (tcols - 1) * px(14)) / tcols
+        for i = 1, min(#facts, rows * tcols) do
+            local f = facts[i]
+            local ci, ri = (i - 1) % tcols, floor((i - 1) / tcols)
+            local x = pad + round(ci * (twid + px(14)))
+            local y = top + ri * tile_h
+            local th = tile_h - px(14)
+            if recapLook() == "cyber" then
+                cyberPanel(c, L, x, y, floor(twid), th, rankColours(tone)[(i - 1) % 3 + 1])
+            else
+                c:rrect(x, y, floor(twid), th, sq and 0 or px(18), tone.soft or tone.track)
+            end
+            local ix = x + px(18)
+            local t_icon = c:text(f.icon, fpx(24), { symbol = true, color = tone.accent })
+            local t_lab = c:text(f.label, fpx(narrow and 16 or 17), { bold = true, caps = true, color = tone.muted, max_w = twid - px(36) - t_icon.w - px(10) })
+            local iy = y + px(12)
+            c:put(t_icon, ix, iy + t_lab.h / 2, "l", "mid")
+            c:put(t_lab, ix + t_icon.w + px(10), iy)
+            local room = twid - px(36)
+            local t_val = c:text(f.value, fpx(28), { bold = true, color = tone.fg, max_w = room })
+            local vy = iy + t_lab.h + px(4)
+            c:put(t_val, ix, vy)
+            if f.sub then
+                local t_sub = c:text(f.sub, fpx(20), { color = tone.muted, max_w = room })
+                if vy + t_val.h + t_sub.h <= y + th - px(4) then c:put(t_sub, ix, vy + t_val.h - px(2)) end
+            end
+            if f.region then c:region(f.region, x, y, floor(twid), th) end
+        end
+        top = top + rows * tile_h + between
+    end
+
+    -- a line of their own from the year, to close on
+    if want.quote > 0 and r.quote then
+        local qh = want.quote
+        local bar = max(3, px(6))
+        c:rrect(pad, top + px(6), bar, qh - px(30), sq and 0 or bar / 2, tone.accent, tone.bg)
+        local t_mark = c:text("\xE2\x80\x9C", fpx(64), { serif = true, bold = true, color = tone.accent })
+        local qx = pad + bar + px(22)
+        local qw = inner - bar - px(22)
+        local src = r.quote.fp and D.info(r.quote.fp)
+        local title = (src and src.title) or r.quote.title
+        local t_src = title and c:text("\xE2\x80\x94 " .. title, fpx(20), { bold = true, color = tone.muted, max_w = qw }) or nil
+        local qsize = fpx(26)
+        local line_h = c:text("Xg", qsize, { serif = true, italic = true }).h
+        local lines = max(1, floor((qh - px(24) - (t_src and t_src.h + px(6) or 0)) / line_h))
+        local t_q = c:textbox(r.quote.text, qsize, qw - px(30), min(4, lines), { serif = true, italic = true, color = tone.fg })
+        local qy = top + floor((qh - px(24) - t_q.h - (t_src and t_src.h + px(6) or 0)) / 2)
+        c:put(t_mark, qx - px(4), qy - floor(t_mark.h * 0.42))
+        c:put(t_q, qx + px(30), qy)
+        if t_src then c:put(t_src, qx + px(30), qy + t_q.h + px(6)) end
+        c:region("quote", pad, top, inner, qh)
+        if not env.sample then A.state[(env.name or "recap") .. "_quote"] = r.quote end
+    end
+    if not env.sample then A.state[(env.name or "recap") .. "_r"] = r end
+    return c
+end
+
+function P.recap.tap(env, region)
+    if not region then return end
+    local name = env.name or "recap"
+    local key = name .. "_yoff"
+    if region == "start" then
+        A.state.recap_started = true
+        A.note("Year in review: started")
+        A.epoch = (A.epoch or 0) + 1
+        return
+    end
+    -- turning the pages
+    local pages = A.state[name .. "_pages"] or { "overview" }
+    local pkey = name .. "_page"
+    local cur = A.clamp(floor(tonumber(A.state[pkey]) or 1), 1, #pages)
+    local to = region == "pg_prev" and cur - 1 or (region == "pg_next" and cur + 1 or tonumber(region:match("^pg:(%d+)$")))
+    if to then
+        A.state[pkey] = A.clamp(to, 1, #pages)
+        A.epoch = (A.epoch or 0) + 1
+        return
+    end
+    do
+        local rr = A.state[name .. "_r"]
+        local si = tonumber(region:match("^sbook:(%d+)$"))
+        local li = tonumber(region:match("^lbook:(%d+)$"))
+        local fp
+        if si and rr and rr.series_files then fp = rr.series_files[si] end
+        if li and rr and rr.more and rr.more.books[li] then fp = rr.more.books[li].fp end
+        local hi = tonumber(region:match("^hbook:(%d+)$"))
+        if hi and rr and rr.hl_files then fp = rr.hl_files[hi] end
+        local sp = tonumber(region:match("^spine:(%d+)$"))
+        if sp and rr and rr.shelf_files then return A.recapBook(env, rr, rr.shelf_files, sp) end
+        local ri = tonumber(region:match("^rbook:(%d+)$"))
+        if ri and rr and rr.race and rr.race[ri] then fp = rr.race[ri].b.fp end
+        local pg_g, pg_i = region:match("^pbook:(%d+):(%d+)$")
+        if pg_g and rr and rr.pace_groups then
+            local g = rr.pace_groups[tonumber(pg_g)]
+            local e = g and g.list[tonumber(pg_i)]
+            fp = e and e.b.fp
+        end
+        if fp then return D.openBook(env.ctx, fp) end
+    end
+    if region == "prev" or region == "next" then
+        local off = floor(tonumber(A.state[key]) or 0) + (region == "prev" and -1 or 1)
+        A.state[key] = A.clamp(off, -RECAP_BACK, 0)
+        A.epoch = (A.epoch or 0) + 1
+        return
+    end
+    local r = A.state[name .. "_r"]
+    local m = tonumber(region:match("^month:(%d+)$"))
+    if m and r then return A.listFinished(env, r.year, m) end
+    if region == "books" and r then
+        local S = A.S
+        return S.open(env.ctx, T("Finished in ") .. r.year, function(api)
+            local rows = {}
+            local list = {}
+            for _, it in ipairs(r.finished or {}) do list[#list + 1] = it end
+            table.sort(list, function(a, b) return (a.month * 100 + (a.day or 0)) < (b.month * 100 + (b.day or 0)) end)
+            for _, it in ipairs(list) do
+                local when = A.date("%b %d", os.time{ year = r.year, month = it.month, day = it.day or 1, hour = 12 })
+                rows[#rows + 1] = { { text = (it.title or "?") .. "  \xC2\xB7  " .. when, callback = function()
+                    api.close()
+                    if not D.isGone(it.fp) then D.openBook(env.ctx, it.fp) end
+                end } }
+            end
+            return rows
+        end)
+    end
+    local i = tonumber(region:match("^cover:(%d+)$"))
+    local fp
+    local rr2 = A.state[name .. "_r"]
+    if i and rr2 and rr2.cover_list then
+        return A.recapBook(env, rr2, rr2.cover_list, i)
+    end
+    if i then
+        local files = (rr2 and rr2.cover_files) or A.state[name .. "_files"]
+        fp = files and files[i]
+    elseif r and region == "book:quick" and r.quickest then fp = r.quickest.item.fp
+    elseif r and region == "book:slow" and r.slowest then fp = r.slowest.item.fp
+    elseif r and region == "book:first" and r.first_book then fp = r.first_book.fp
+    elseif r and region == "book:last" and r.last_book then fp = r.last_book.fp
+    elseif region == "quote" then
+        local q = A.state[name .. "_quote"]
+        if q and q.fp then return D.openQuote(env.ctx, q.fp, q.text) end
+    end
+    if fp and not D.isGone(fp) then D.openBook(env.ctx, fp) end
+end
+
+-- A finished book of the recap tapped: its card (as on the cover calendar)
+-- with its year in figures, and buttons to take it out of the recap or to
+-- delete its reading statistics. list = the books in order, i = the one.
+function A.recapBook(env, r, list, i)
+    local view = A.dayView and A.dayView()
+    local stats = {}
+    for _, b in ipairs((r.more or {}).all or {}) do
+        stats[D.recapKey(b) or ""] = b
+        if b.title then stats["t:" .. b.title:lower()] = stats["t:" .. b.title:lower()] or b end
+    end
+    local function statOf(e)
+        return stats[D.recapKey(e) or ""] or (e.title and stats["t:" .. e.title:lower()]) or {}
+    end
+    local entries = {}
+    for k, it in ipairs(list) do
+        local b = statOf(it)
+        entries[k] = { fp = (it.fp and not D.isGone(it.fp)) and it.fp or nil, title = it.title, author = it.author,
+            md5 = it.md5 or b.md5, year = it.year, month = it.month, day = it.day, secs = b.secs or 0, pages = b.pages or 0,
+            first = b.first, last = b.last }
+    end
+    local function refreshCard()
+        A.epoch = (A.epoch or 0) + 1
+        D.gen = (D.gen or 0) + 1
+        if env.refresh then pcall(env.refresh) end
+    end
+    local opts = {
+        i = i,
+        header = A.tr(T("Finished in %1"), r.year),
+        cells = function(e)
+            local cells = {
+                { hoursText(e.secs or 0), A.tr(T("Read in %1"), r.year) },
+                { A.thousands(e.pages or 0), T("Pages read") },
+            }
+            if e.month then cells[#cells + 1] = { shortDate(r.year, e.month, e.day or 1), T("Finished") } end
+            if e.first and e.first > 0 and e.month then
+                local done = os.time{ year = r.year, month = e.month, day = e.day or 1, hour = 12 }
+                local days = max(1, math.floor((done - e.first) / 86400 + 0.5) + 1)
+                cells[#cells + 1] = { spanText(days), T("To finish") }
+            end
+            return cells
+        end,
+        actions = {
+            { T("Hide from the recap"), function(e, v)
+                D.recapHide(e, true)
+                v:close()
+                refreshCard()
+            end },
+            { T("Delete its statistics"), function(e, v)
+                local UIManager = require("ui/uimanager")
+                local ConfirmBox = require("ui/widget/confirmbox")
+                UIManager:show(ConfirmBox:new{
+                    -- (over the book's card, which stays on top of others)
+                    modal = true,
+                    text = A.tr(T("Delete all the reading statistics of \xE2\x80\x9C%1\xE2\x80\x9D?\n\nIts time and pages go from every card, as with KOReader's Reset statistics per book. This can't be undone."), e.title or "?"),
+                    ok_text = T("Delete"),
+                    ok_callback = function()
+                        local ok, err = pcall(D.deleteBookStats, e.md5, e.title)
+                        if not ok then A.log("Year in review: could not delete statistics", err) end
+                        v:close()
+                        refreshCard()
+                    end,
+                })
+            end, danger = true },
+        },
+    }
+    if view and pcall(view, env.ctx, "", entries, opts) then return end
+    -- (no card: open the book)
+    local e = entries[i]
+    if e and e.fp then D.openBook(env.ctx, e.fp) end
+end
+
+function P.recap.keep(region)
+    return region == "prev" or region == "next" or region == "pg_prev" or region == "pg_next" or region == "start"
+        or (type(region) == "string" and region:match("^pg:") ~= nil)
+end
+end)()
+
 -- for ornaments.lua
+A.panelEmpty = emptyState
 A.panelCard, A.minFont, A.cozyHeart, A.statsFor, A.yearFor = card, minFont, cozyHeart, statsFor, yearFor
 
 return P

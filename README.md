@@ -30,6 +30,27 @@ The ring designs and the idea of a reading dashboard come from
   <img src="docs/images/simpleui-forest.png" width="32%" alt="The Dashboard in the Forest style over a Simple UI wallpaper">
 </p>
 
+## New in 1.5.3
+
+- **Year in review:** a 12-page recap of your reading year, with its own
+  Dashboard page (Recap). Each style gives it its own look.
+- **TBR year:** plan the books you want to read, month by month, this year
+  or next.
+- **Book club, the whole year:** every month's picks on one card, next
+  year's too.
+- **Bookshelf progress bars in your style**, **Duplicate modules**,
+  **Your books**, **Streak grace**, a **Status** button on book cards, and
+  other colours **in night mode**.
+
+<p align="center">
+  <img src="docs/images/recap-overview-christmas.png" width="24%" alt="Year in review, the overview, in the Christmas style">
+  <img src="docs/images/recap-books-christmas.png" width="24%" alt="Year in review, every book finished">
+  <img src="docs/images/recap-genres-christmas.png" width="24%" alt="Year in review, where your time went, as Christmas baubles">
+  <img src="docs/images/bookclub-tbr-year.png" width="24%" alt="A Book club's whole year and the TBR year">
+</p>
+
+The full list is in the [changelog](CHANGELOG.md).
+
 ## New in 1.5
 
 **Styles to download.** Tools > Reading Log > Styles and colours > **Get
@@ -78,7 +99,8 @@ And more:
 - **The Yearly page goes back through the years**, like the Monthly page.
 - **What counts as finished is up to you**: marked finished, read to the
   end, or either.
-- **Change a book's dates** when the start or finish date is wrong.
+- **Change a book's dates** when the start or finish date is wrong (now in
+  [Your books](#your-books)).
 - **Goals for one collection**: a Year goal or Pages goal for a TBR
   collection, say.
 - **Quotes can open at the highlight.**
@@ -354,6 +376,7 @@ undoes every change.
 | **Trends** | Monthly challenge beside Finish forecast, Reading trends |
 | **Library** | Library stats, Random pick beside Most-read authors, Quote of the day |
 | **Calendar** | Cover calendar: every day of the month with the cover of the book you read |
+| **Recap** | Year in review: your year on one page |
 
 On the Monthly page, the big arrows at the top step back one month at a time
 (up to twelve months), and a **Today** button brings you back. Every card on
@@ -380,6 +403,34 @@ picture of your own (PNG, JPEG or SVG). The buttons follow your style:
 rounded keys for Default, pastel pills for Cute, cut-corner keys for Cyber and
 brass for Dark Academia. Tap the open tab to come back to the panel from a
 tab's list; hold a button to see what it does.
+
+## Bookshelf's progress bars in your style
+
+With Bookshelf, Tools > Reading Log > **Bookshelf progress bars in my style**
+draws the bars of Bookshelf's home-screen lines (the `%bar` in a line) in the
+style your cards use, in your accent colours:
+
+| Style | The bar |
+| --- | --- |
+| Default | a rounded bar |
+| Cute | a row of hearts filling up |
+| Cyber | lit segments, the last one bright |
+| Dark Academia | a ledger's double rule, a brass bar and a diamond at the tip |
+| Your mix | as its rings: hearts, segments or the pocket watch |
+| Gothic | a thread of silk, a spider at the end |
+| Dachshund | paw prints |
+| Forest | a row of pines |
+| Ocean | a wave, a fish riding it |
+| Space | a trail of stars to a ringed planet |
+| Honey | honey, dripping |
+| Christmas | a string of lights |
+| Winter | snowflakes |
+
+Any other downloaded style gets a rounded bar in its colours. It's off until
+you switch it on. One line can use it on its own too: in Bookshelf's line
+editor, tap **Bar:** until it says **Reading Log**. Raise the bar's height to
+around 200% so the pictures have room: a bar under 10 px is drawn as a plain
+rounded bar, and vertical or reversed bars are left to Bookshelf.
 
 ## The Mini dashboard
 
@@ -459,7 +510,7 @@ theme, after Cyber or Dark Academia).
 | **This week** | A bar for each day this week, in pages or minutes. | Reading calendar |
 | **Year goal** | Books finished this year against your goal, and whether you're on track. Shares its goal with the home screen's Reading goals. Or pick a collection in its settings: then only that collection's books count, against the card's own number (the whole collection to start with). Or a jar that fills with a heart per book, shards, a terminal syncing the books you finished, or a globe. | |
 | **Pages goal** | Pages read this year (or this month, or this week) against a goal you set on the card, how far ahead or behind you are, and how many pages a day it takes to get there. Pick a collection in its settings to count only the pages read in its books. With a downloaded style, its year-goal picture fills with your pages. | |
-| **Book club** | This month's picks from your book club collection with your progress on each, days left in the month, and how much of the club's list you've read. The Garden look grows each progress bar as a stem and puts a dragonfly on finished covers. | A book opens it |
+| **Book club** | This month's picks from your book club collection with your progress on each, days left in the month, and how much of the club's list you've read. The Garden look grows each progress bar as a stem and puts a dragonfly on finished covers. **Show: The whole year** turns it into the club's year: a tile for every month with its picks, each one ticked when read, this month framed, and the year's tally; the arrows go back to earlier years and forward to next year (and later years you've chosen books for), and a month opens its books or lets you choose them. | A book opens it |
 | **Today's timeline** | When you read today: each sitting as a block along the day, and a list of them with the time, the book and how long. | Reading calendar |
 
 **Hearts instead of rings:** in the settings of Activity rings, Week rings,
@@ -525,19 +576,26 @@ style, picked in its settings or all at once with the style.
 | **Random pick** | A book you haven't started, new every day, week or month, or only when you tap Another. Pick from the whole library or one collection, and only the genres or authors you choose. In a series it only offers the next book: six books into eight, it picks the seventh, never the eighth. | Open opens the book, Another picks again |
 | **Quote of the day** | One of your own highlights, with the book it came from (with Bookshelf, the day starts on the same quote as its own Quote of the day). | Opens the book where you left off, or at the highlight itself (its settings: Tapping a quote opens); Another picks a different one at random, never more than two in a row from one book |
 | **Quote of the day 2, 3 and 4** | More random highlights, one per card. Each picks its own, never the same one as your other quote cards. | Opens the book; Another shows a different one |
+| **Book club 2, 3, 4 and Decades 2, 3, 4** | Copies with settings of their own: a second book club with its own collection and picks, Decades for another collection. Turn them on in Tools > Reading Log > Duplicate modules (Book club and Decades: 1 as they come; Quote of the day: 4). | As their first |
+
+### Year in review
+
+| Module | What it does | Tap |
+| --- | --- | --- |
+| **Year in review** | Your year, page by page, like a year-end recap. **The overview:** books, hours, pages and reading days in big figures; a bar of hours for each month with the best and the slowest picked out; tiles for best month, slowest month, longest streak, biggest day, when you read most, longest sitting, top author, quickest and slowest reads and more. **Every book finished**, cover to cover; tap one (or its spine on the shelf) for its card with its time and pages this year, when you finished it and how long it took, and buttons to hide it from the recap or delete its statistics (hidden books are listed in the card's settings, to show again). **Your year on a shelf:** every book as a spine, as thick as its pages and coloured by genre (no genre: your style's colours), with your longest, shortest and average. **Where your time went:** a map of your genres, each a block as big as its share of your time with its hours and percentage, and the one you got more into as the year went on. **Your people:** your top author, big, and your top five as piles of their books, each book as thick as the time you spent in it. **On repeat:** the series you binged, its covers, and how fast. **Where you lived:** the five books you spent most time in. **Your highlights:** a podium of your three most-highlighted books and a line from the top one, framed. **Your pace:** a race, each of your books in its own lane as far along as its pages an hour, with the finish flag; then your typical sitting, with all of them by length as piles of books. **When you read:** your day hour by hour with morning, afternoon, evening and night marked, how your reading splits between them, the days of the week, and every day of the year. **Milestones:** your year as a timeline: first book, 10th book, 1,000 pages, 100 hours, your streak, your biggest day, your goal. **This year vs last year:** this year's books and last year's as two piles, then hours, pages, reading days and your typical sitting, with the change (a year still going is compared with last year by the same date). Turn the pages with the arrows and dots at the bottom; the arrows at the top step back up to ten years. Genres and series come from your books' metadata. It has its own Dashboard page, **Recap**. | A month lists its books; a cover or spine opens its card (set its status, hide it from the recap, or delete its statistics) |
 
 ### Calendar
 
 | Module | What it does | Tap |
 | --- | --- | --- |
-| **Cover calendar** | The month's pages read, books read and time read along the top, then every day with the cover of the book you read most that day and the time read under it; a second book fans out behind it. Days you didn't read show just the date. The arrows step back through the last twelve months, and **Today** comes back. | A day lists its books; a book opens it |
+| **Cover calendar** | The month's pages read, books read and time read along the top, then every day with the cover of the book you read most that day and the time read under it; a second book fans out behind it. Days you didn't read show just the date. The arrows step back through the last twelve months, and **Today** comes back. | A day lists its books, each on its card with a **Status** button (Reading, On hold, Finished); a book opens it |
 | **Week in covers** | This week's days with their covers and time read, in one row: good for the top of the home screen or the Mini dashboard. | A day lists its books |
 
 ### Controls
 
 | Module | What it does | Tap |
 | --- | --- | --- |
-| **Control centre** | One to eight buttons, each with an icon (or a PNG or JPEG picture of your own) and any action you pick (Wi-Fi, night mode, a plugin, sleep), lit up when they're on, plus brightness and warmth in ten steps. Put it on the Today page or anywhere else. | Each button runs its action; tap a step to set the light |
+| **Control centre** | One to eight buttons, each with an icon (one of KOReader's icons, an icon pack's such as Solar, or a PNG, JPEG or SVG picture of your own) and any action you pick (Wi-Fi, night mode, a plugin, sleep), lit up when they're on, plus brightness and warmth in ten steps. Put it on the Today page or anywhere else. | Each button runs its action; tap a step to set the light |
 | **Device** | The battery large, then storage free, the memory KOReader is using, Wi-Fi and the front light, each with a level bar. Checked once a minute and redrawn only when something changes. Or as a heart (Cute), a system monitor (Cyber) or a candle and ledger (Dark Academia). | Battery statistics |
 
 To put the Control centre (or This week vs last) on a Dashboard page:
@@ -555,6 +613,7 @@ page, tap **+ Add a row**, and pick the card.
 | Module | What it does | Tap |
 | --- | --- | --- |
 | **TBR shelf** | A row of covers from one collection (your TBR, say), labelled with your progress or as digital or hardcopy. | A cover opens the book |
+| **TBR year** | Plan your reading ahead: a tile for every month of the year with the books you chose for it, each one ticked when read, and the year's tally. Choose its collection in its settings, then tap a month (or *Choose the books for each month…*) to put books in it; a book already planned for another month says which. **Opens on: Next year** starts it on next year; the arrows go back to this year and earlier. | A month opens its books, or lets you choose them |
 | **Finish by** | One book against a date, such as a library loan: days left, pages a day needed, and whether you're on pace. | Opens the book |
 
 ## What counts as finished
@@ -572,6 +631,54 @@ settings of the cards that count finished books):
   99% since you last began the book.
 - **Either**: one or the other.
 
+## Your books
+
+Tools > Reading Log > Your reading > **Your books**: every book you've read,
+deleted ones too, and the books you add by hand.
+
+- **Sort** A to Z or most recent first, and show **all years** or one.
+- A book's page: its **status** (Unopened, Reading, On hold, Finished),
+  when you **started** and **finished** it (for when the
+  statistics or your home screen have it wrong; a deleted book too),
+  **Hide from your stats** (left out of the books you've read, the covers,
+  the lists and the Year in review; its reading time stays in the days you
+  read it), **Hide from the yearly recap only**, or **Delete its
+  statistics**.
+- **Add a book** read on paper or on another reader: its title, author and
+  pages, then its dates. It counts as read in the month you finished it, as
+  a plain cover with its title.
+
+A book's card (a day of the Cover calendar, a book of the Year in review)
+also has a **Status** button: Reading, On hold or Finished.
+
+## Night mode
+
+Styles and colours > **In night mode**:
+
+- **Automatic** (as it comes): with the White colours the cards turn dark
+  with the screen, like the rest of KOReader; other colours keep their look.
+- **Turn over with the screen**, whatever the colours.
+- **Same as by day**: the cards look as they do by day.
+- **White**, **Dark** or **Paper** (or the style's own colours): those
+  colours at night, shown as they are. White by day and Dark at night, say.
+- Any other style's colours (Cyber colours, Christmas colours, ...): that
+  style's colours at night, on top of your style by day.
+
+Styles and colours shows Style, Colours, In night mode and Font as one row
+each, with what's chosen (Style: Christmas); tap a row to choose from its list.
+
+## Streak grace
+
+Tools > Reading Log > **Your reading** > **Streak grace** (also in the
+settings of the Streak flame and Activity rings): how many days in a row you
+can go without reading before your streak breaks. **Off** (the default): one
+whole day without reading breaks it. **1 day**, **2 days** or **3 days**: you
+can skip that many days in a row and keep it. A streak counts the days you
+read; skipped days don't add to it. Every streak follows it: the streak
+cards, the reader panel and the Year in review. The Bookshelf stats-row patch
+in [bookshelf-patches](https://github.com/stevenzamora1/bookshelf-patches)
+follows it too.
+
 ## Make it yours
 
 Long-press any card for its settings (in Bookshelf, **Module settings**):
@@ -588,7 +695,9 @@ Long-press any card for its settings (in Bookshelf, **Module settings**):
   Cyber, Dark Academia, or one you downloaded), its Colours (the style's own
   when it has some, or White, Dark or Paper), two accent colours (sixteen
   colours, or four shades of grey), the **Screen** (Automatic, Colour, or
-  Black and white, which keeps the pickers to shades of grey), the **Font**
+  Black and white, which keeps the pickers to shades of grey), **In night
+  mode** (Automatic: White cards turn over with the screen, other colours
+  keep theirs; or always keep, or always turn over), the **Font**
   (a serif style's own, your UI font, or any font on your reader), and how cards look on
   their own (matching the home screen or framed in the colours, with
   Default or Cute). The day the week starts on

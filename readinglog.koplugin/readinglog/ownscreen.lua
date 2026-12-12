@@ -436,7 +436,7 @@ end
 -- smallest take a tenth), so a 10 could never be switched on; once it's on,
 -- that widget can go and the Dashboard can be set to 10/10.
 A.ZEN_SIZES = { 2, 3, 4, 5, 6, 8, 9, 10 }
-local ZEN_OWN = { dashboard = 9, mini = 2, calendar = 8, trends = 6 }
+local ZEN_OWN = { dashboard = 9, mini = 2, calendar = 8, trends = 6, recap = 9 }
 function A.zenUnits(name)
     local v = tonumber(A.get("zen_units_" .. name, nil))
     if v then return A.clamp(floor(v), 1, 10) end

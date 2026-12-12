@@ -38,14 +38,20 @@ local function ownRefresh(ctx)
     if type(fn) ~= "function" then return nil end
     local id = ctx.entry and ctx.entry.id
     if not id then return fn end
+    -- One refresh per card, for good: Bookshelf hands over a new one with
+    -- every redraw, and anything waiting to redraw the card (a figure being
+    -- worked out) would otherwise pile up one per redraw. It calls whichever
+    -- Bookshelf handed over last (the card as it is on screen now).
     local slot = A.state.refreshers[id]
-    if not slot or slot.fn ~= fn then
-        slot = { fn = fn, wrapped = function(...)
+    if not slot then
+        slot = {}
+        slot.wrapped = function(...)
             A.state.own_redraw[id] = true
-            return fn(...)
-        end }
+            return slot.fn(...)
+        end
         A.state.refreshers[id] = slot
     end
+    slot.fn = fn
     return slot.wrapped
 end
 
@@ -112,13 +118,13 @@ end
 
 -- The box a panel gets. Grids hand over a height; the start menu does not,
 -- so the panel takes a height that suits its width there.
-local function boxFor(def, ctx)
+local function boxFor(def, ctx, name)
     local w = max(40, floor(tonumber(ctx.width) or 300))
     local h
     if ctx.height and ctx.height > 0 then
         h = floor(ctx.height)
     else
-        h = floor(w * ((w < 760 and def.ratio_narrow) or def.ratio))
+        h = floor(w * A.cardRatio(name, w))
         if ctx.max_height and h > ctx.max_height then h = floor(ctx.max_height) end
     end
     return w, max(40, h)
@@ -410,7 +416,11 @@ A.state.poll_seen = A.state.poll_seen or {}
 function A.render(name, ctx)
     local def = P[name]
     A.attend(ctx)
-    local w, h = boxFor(def, ctx)
+    local w, h = boxFor(def, ctx, name)
+    -- a preview in Bookshelf's module list: noted as it is drawn and as it
+    -- is painted, so a crash there says which card it was on
+    local preview = ctx and (ctx.preview or ctx.surface == "picker")
+    if preview then A.note("preview", name, w, h) end
     if def.poll and ctx and ctx.entry and ctx.entry.id and not ctx.preview then
         local ok, sig = pcall(def.poll)
         A.state.poll_seen[ctx.entry.id] = ok and sig or nil
@@ -419,6 +429,13 @@ function A.render(name, ctx)
     -- painted once and kept (see the paint cache in init.lua); not the
     -- clocks, which are a new picture every minute
     c.cache_me = not def.tick
+    if preview then
+        local paint = c.paintTo
+        c.paintTo = function(self, ...)
+            A.note("preview painted", name)
+            return paint(self, ...)
+        end
+    end
     declareRegions(ctx, c)
     if def.tick then A.clockRefresh(ctx, c.w, c.h, 0, c.h) end
     return c
@@ -544,28 +561,31 @@ A.DASH_PAGES = {
       rows = { { "library" }, { "pick", "authors" }, { "quote" } } },
     { id = "calendar", label = T("Calendar"), heading = false, kicker = "month",
       rows = { { "calendar" } } },
+    -- the year on one page (the card has its own year arrows)
+    { id = "recap", label = T("Recap"), heading = false,
+      rows = { { "recap" } } },
 }
 
 -- How tall a card wants to be, as a share of the page. A row takes the larger
 -- of its cards' shares; the rows then stretch to fill the page between them.
 A.DASH_WEIGHT = {
     banner = 0.13, continue = 0.355, activity = 0.24, week_rings = 0.27, month_rings = 0.40, goal = 0.24,
-    bookclub = 0.235, tbr = 0.36, genres = 0.215, year_covers = 0.30, week = 0.27,
+    bookclub = 0.235, tbr = 0.36, tbr_year = 0.5, genres = 0.215, year_covers = 0.30, week = 0.27,
     heatmap = 0.25, year_chart = 0.30, finished = 0.355, deadline = 0.27,
     longest_year = 0.36, longest_month = 0.36,
     year_time = 0.36, month_totals = 0.40, month_chart = 0.30, when_read = 0.36,
     challenge = 0.33, forecast = 0.33, trends = 0.62, control = 0.24, compare = 0.34,
     library = 0.27, authors = 0.37, pick = 0.37, quote = 0.25, timeline = 0.27,
     calendar = 0.9, cover_week = 0.3, quote2 = 0.25, quote3 = 0.25, quote4 = 0.25, device = 0.24,
-    total_pages = 0.27, pages_goal = 0.24, finish_speed = 0.42, decades = 0.42,
+    total_pages = 0.27, pages_goal = 0.24, finish_speed = 0.42, decades = 0.42, recap = 1.0,
 }
 -- The order cards are offered in when editing a page.
 A.DASH_CARDS = { "banner", "continue", "activity", "week_rings", "month_rings", "month_totals", "month_chart",
-                 "when_read", "goal", "pages_goal", "bookclub", "tbr", "genres", "year_covers", "week", "year_chart",
+                 "when_read", "goal", "pages_goal", "bookclub", "tbr", "tbr_year", "genres", "year_covers", "week", "year_chart",
                  "year_time", "heatmap", "finished", "longest_year", "longest_month", "finish_speed", "deadline",
                  "trends", "challenge", "forecast", "control", "device", "total_pages", "compare",
                  "library", "authors", "decades", "pick", "quote", "timeline", "calendar", "cover_week",
-                 "quote2", "quote3", "quote4" }
+                 "quote2", "quote3", "quote4", "recap" }
 A.DASH_MAX_ROWS = 6
 A.DASH_MAX_PAGES = 8
 
@@ -663,7 +683,7 @@ end
 
 local function rowWeight(row)
     local wgt = 0
-    for _, name in ipairs(row.cards) do wgt = max(wgt, A.DASH_WEIGHT[name] or 0.25) end
+    for _, name in ipairs(row.cards) do wgt = max(wgt, A.cardWeight(name)) end
     return wgt * (row.k or 1)
 end
 
@@ -999,6 +1019,8 @@ local function cardOptions(with_none)
     for _, name in ipairs(A.DASH_CARDS) do
         if type(P[name]) == "table" then opts[#opts + 1] = { name, P[name].title } end
     end
+    -- A to Z by the name shown (in the reader's language), easier to find
+    A.sortByTitle(opts, function(o) return o[2] end, with_none and 2 or 1)
     return opts
 end
 
@@ -1226,23 +1248,28 @@ function Dashboard.show_settings(ctx)
             rows[#rows + 1] = { { text = T("Card settings") .. ELLIPSIS, callback = function()
                 api.close()
                 S.open(ctx, T("Card settings"), function(sub)
-                    local list, seen = {}, {}
+                    local list, seen, names = {}, {}, {}
                     local line = {}
                     for _, page in ipairs(A.dashPages()) do
                         for _, r in ipairs(pageRows(page)) do
                             for _, name in ipairs(r.cards) do
                                 if not seen[name] then
                                     seen[name] = true
-                                    line[#line + 1] = { text = P[name].title, callback = function()
-                                        sub.close()
-                                        S.card(name, ctx, function()
-                                            return makeEnv(name, ctx, 0, 0, { nested = true, slot = 1 })
-                                        end, show)
-                                    end }
-                                    if #line == 2 then list[#list + 1] = line; line = {} end
+                                    names[#names + 1] = name
                                 end
                             end
                         end
+                    end
+                    -- A to Z by the name shown, not in page order
+                    A.sortByTitle(names, function(name) return P[name].title end)
+                    for _, name in ipairs(names) do
+                        line[#line + 1] = { text = P[name].title, callback = function()
+                            sub.close()
+                            S.card(name, ctx, function()
+                                return makeEnv(name, ctx, 0, 0, { nested = true, slot = 1 })
+                            end, show)
+                        end }
+                        if #line == 2 then list[#list + 1] = line; line = {} end
                     end
                     if #line > 0 then list[#list + 1] = line end
                     list[#list + 1] = { { text = T("Back"), callback = function() sub.close(); show() end } }

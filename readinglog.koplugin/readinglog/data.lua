@@ -81,6 +81,12 @@ function D.warm(names, gap)
         i = i + 1
         local name = names[i]
         if not name then return end
+        -- (not while the Year in review is read: it goes first, alone)
+        if D.recapLoading and D.recapLoading() then
+            i = i - 1
+            UIManager:scheduleIn(2, step)
+            return
+        end
         local s = _slots[name]
         if s and s.get and not s.busy then pcall(s.get, nil, true) end
         UIManager:scheduleIn(gap or 0.5, step)
@@ -98,8 +104,12 @@ local function deferred(name, o, compute)
     local function run()
         local key = o.key and o.key() or nil
         local t0 = wall()
+        if o.heavy then A.note("job", name, "started", string.format("memory %.0f KB", collectgarbage("count"))) end
         local ok, v = pcall(compute)
         s.cost = wall() - t0
+        if o.heavy or s.cost > 1 then
+            A.note("job", name, string.format("%.2fs memory %.0f KB", s.cost, collectgarbage("count")))
+        end
         if not ok then A.log(name, "failed:", v) end
         local first = s.value == nil
         s.value = (ok and v) or false
@@ -160,8 +170,16 @@ end
 local _info = {}
 function D._info_reset() _info = {} end
 
+-- Books finished whose file is gone (deleted, or not on this reader): they
+-- go into the lists under a name of their own, "gone:<md5 or title|author>",
+-- with what the statistics or the finished log remember of them.
+local _gone = {}
+function D.isGone(fp) return type(fp) == "string" and _gone[fp] ~= nil end
+
 -- Title / author / genres / series for a file (custom metadata applied).
 function D.info(fp)
+    local g = _gone[fp]
+    if g then return g end
     local c = _info[fp]
     if c then return c end
     local ok, rec = pcall(A.host.bookMeta, fp)
@@ -362,14 +380,24 @@ function D.bookDates(fp)
     return { start = type(e.start) == "string" and e.start or nil, finish = type(e.finish) == "string" and e.finish or nil }
 end
 
---- Set (or clear, with nil) a book's start and finish dates.
-function D.setBookDates(fp, start, finish)
+--- Set (or clear, with nil) a book's start and finish dates. book: for a
+--- book whose file is gone (fp "gone:..."), its title, author and checksum,
+--- so a finish date set for it counts it even if nothing else did.
+function D.setBookDates(fp, start, finish, book)
     local all = {}
     for k, v in pairs(bookDatesAll()) do all[k] = v end
-    if start or finish then all[fp] = { start = start, finish = finish } else all[fp] = nil end
+    if start or finish then
+        local e = { start = start, finish = finish }
+        if type(book) == "table" and fp:sub(1, 5) == "gone:" then
+            e.title, e.author, e.md5, e.pages = book.title, book.author, book.md5, book.pages
+        end
+        all[fp] = e
+    else
+        all[fp] = nil
+    end
     A.set("book_dates", next(all) and all or nil)
     -- the book's own settings file: its finish date, when it is marked finished
-    if finish then
+    if finish and D.fileExists(fp) then
         pcall(function()
             local ds = require("docsettings"):open(fp)
             local summary = ds:readSetting("summary")
@@ -390,6 +418,99 @@ local function ymdParts(s)
     return tonumber(y), tonumber(m), tonumber(d)
 end
 D.ymdParts = ymdParts
+
+-- ─── Your books: hidden from your stats, and added by hand ──────────────────
+-- Tools > Reading Log > Your books. A book hidden there is left out of the
+-- books you've read (the counts, covers, lists and the Year in review); its
+-- reading time stays in the days it was read (KOReader's statistics keep
+-- time by day). Kept by its checksum and by its title (key -> title).
+function D.hiddenBooks()
+    local h = A.get("hidden_books", nil)
+    return type(h) == "table" and h or {}
+end
+function D.isHidden(b)
+    if type(b) ~= "table" then return false end
+    local h = D.hiddenBooks()
+    if b.md5 and b.md5 ~= "" and h[b.md5] then return true end
+    return type(b.title) == "string" and h["t:" .. b.title:lower()] ~= nil
+end
+function D.setHidden(b, on)
+    local h = {}
+    for k, v in pairs(D.hiddenBooks()) do h[k] = v end
+    local keys = {}
+    if b.md5 and b.md5 ~= "" then keys[#keys + 1] = b.md5 end
+    if type(b.title) == "string" then keys[#keys + 1] = "t:" .. b.title:lower() end
+    for _, k in ipairs(keys) do h[k] = on and (b.title or "?") or nil end
+    A.set("hidden_books", next(h) and h or nil)
+end
+
+-- Books added by hand (read on paper, or on another reader): { id, title,
+-- author, pages, start, finish }. One with a finish date counts as read in
+-- its month, as a plain cover with its title.
+function D.addedBooks()
+    local l = A.get("added_books", nil)
+    return type(l) == "table" and l or {}
+end
+function D.saveAddedBook(b)
+    local list, done = {}, false
+    for _, e in ipairs(D.addedBooks()) do
+        if e.id == b.id then list[#list + 1] = b; done = true else list[#list + 1] = e end
+    end
+    if not done then list[#list + 1] = b end
+    A.set("added_books", list)
+end
+function D.removeAddedBook(id)
+    local list = {}
+    for _, e in ipairs(D.addedBooks()) do if e.id ~= id then list[#list + 1] = e end end
+    A.set("added_books", #list > 0 and list or nil)
+end
+
+--- A book's status, set as KOReader's book menu does ("new": unopened, no
+--- status; "reading"; "on_hold"; "finished"), keeping the rest of its
+--- settings (its note, rating, highlights).
+function D.setStatus(fp, v)
+    local ok = pcall(function()
+        local DocSettings = require("docsettings")
+        local ds = DocSettings:open(fp)
+        local summary = ds:readSetting("summary") or {}
+        local ko = ({ reading = "reading", on_hold = "abandoned", finished = "complete" })[v]
+        summary.status = ko
+        summary.modified = os.date("%Y-%m-%d")
+        ds:saveSetting("summary", summary)
+        if v == "new" then
+            -- as never opened: no place in it either
+            ds:delSetting("percent_finished")
+            ds:delSetting("last_xpointer")
+            ds:delSetting("last_page")
+        end
+        ds:flush()
+        pcall(function()
+            local BookList = require("ui/widget/booklist")
+            if BookList.setBookInfoCacheProperty then
+                BookList.setBookInfoCacheProperty(fp, "status", ko or "new")
+                if v == "new" then BookList.setBookInfoCacheProperty(fp, "percent_finished", nil) end
+            end
+        end)
+    end)
+    A.note("Book status set:", tostring(fp), v, ok and "" or "failed")
+    return ok
+end
+
+--- After a change in Your books (or a book's status): every copy of Reading
+--- Log (Simple UI's and Bookshelf's) works its figures out again and redraws.
+function D.booksChanged()
+    for _, k in ipairs({ "readinglog_kit", "almanac_kit" }) do
+        local K = package.loaded[k]
+        if type(K) == "table" and K.D then
+            pcall(K.D.invalidate)
+            pcall(K.D.recapReload)
+            K.setEpoch = (K.setEpoch or 0) + 1
+            K.epoch = (K.epoch or 0) + 1
+            K.D.gen = (K.D.gen or 0) + 1
+            pcall(K.host.redrawAll)
+        end
+    end
+end
 
 -- The first month the Monthly page can go back to: twelve before this one.
 local BACK_MONTHS = 12
@@ -413,6 +534,7 @@ local function computeYear(want_year)
     local list = {}
     local extra = 0      -- counted this year, but no file or no month to place it in
     local excluded = 0   -- listed this year, but left out of the count
+    local su_extra = 0   -- Simple UI's count of its finished books with no file
 
     -- the last time each book was opened, from the history
     local opened_at = {}
@@ -425,15 +547,35 @@ local function computeYear(want_year)
     -- date is pulled back to the last day of real reading on or before it.
     local fixer = D.finishFixer and D.finishFixer() or nil
     local overrides = bookDatesAll()
-    local added, added_book = {}, {}
+    local added, added_book, added_md5 = {}, {}, {}
     local merge = D.mergeBooks()
+    local gone_this_year = 0
+    -- an item into the year, the month and the Monthly page's months
+    local function place(item, skip_count)
+        -- hidden in Your books: not among the books read
+        if D.isHidden(item) then return end
+        local y, m = item.year, item.month
+        local key = ymKey(y, m)
+        if key >= first_key then
+            recent[key] = recent[key] or {}
+            recent[key][#recent[key] + 1] = item
+        end
+        if y == t.year then
+            months[m][#months[m] + 1] = item
+            list[#list + 1] = item
+            if skip_count then excluded = excluded + 1 end
+        end
+    end
     local function add(fp, y, m, d, skip_count)
         if added[fp] then return end
         -- the same book under another file (two copies of it): once
         local info0 = D.info(fp)
         local bk = merge and info0 and D.bookKey(info0.title, info0.author) or nil
         if bk and added_book[bk] then added[fp] = true return end
-        local o = overrides[fp]
+        -- (dates set in Your books for it as a book whose file is gone: a
+        -- file deleted with its settings folder left behind)
+        local md5_0 = D.bookMd5 and D.bookMd5(fp) or nil
+        local o = overrides[fp] or (md5_0 and overrides["gone:" .. md5_0])
         local oy, om, od = ymdParts(type(o) == "table" and o.finish)
         if oy then
             -- a finish date set by hand: as it is
@@ -448,23 +590,43 @@ local function computeYear(want_year)
         end
         added[fp] = true
         if bk then added_book[bk] = true end
+        local md5 = D.bookMd5 and D.bookMd5(fp) or nil
+        if md5 then added_md5[md5] = true end
         -- outside both this year and the months the Monthly page goes back to
         if y ~= t.year and ymKey(y, m) < first_key then return end
         local info = D.info(fp)
         local _, _, pages = D.progress(fp)
         local item = { fp = fp, year = y, month = m, day = d or 1, title = info.title,
             author = info.author, genres = info.genres, pages = tonumber(pages) or 0,
-            excluded = skip_count or nil }
-        local key = ymKey(y, m)
-        if key >= first_key then
-            recent[key] = recent[key] or {}
-            recent[key][#recent[key] + 1] = item
-        end
-        if y == t.year then
-            months[m][#months[m] + 1] = item
-            list[#list + 1] = item
-            if skip_count then excluded = excluded + 1 end
-        end
+            excluded = skip_count or nil, md5 = md5 }
+        place(item, skip_count)
+    end
+    -- A finished book whose file is gone: g = { title, author, md5, pages,
+    -- y, m, d }. Counted once, like any other (not when the same book, by
+    -- its MD5 or its title and author, is counted already).
+    local function addGone(g)
+        if not (g and g.y and g.m and g.m >= 1 and g.m <= 12) then return end
+        local bk = D.bookKey(g.title, g.author)
+        if (g.md5 and added_md5[g.md5]) or (bk and added_book[bk]) then return end
+        if g.md5 then added_md5[g.md5] = true end
+        if bk then added_book[bk] = true end
+        local fp = "gone:" .. (g.md5 or bk or tostring(g.title))
+        -- a finish date set in Your books
+        local o = overrides[fp]
+        local oy, om, od = ymdParts(type(o) == "table" and o.finish)
+        if oy then g.y, g.m, g.d = oy, om, od end
+        if g.y ~= t.year and ymKey(g.y, g.m) < first_key then return end
+        _gone[fp] = { title = g.title or "?", author = g.author, genres = {}, gone = true }
+        local item = { fp = fp, gone = true, year = g.y, month = g.m, day = g.d or 1, title = g.title or "?",
+            author = g.author, genres = {}, pages = tonumber(g.pages) or 0, md5 = g.md5 }
+        place(item)
+        if g.y == t.year then gone_this_year = gone_this_year + 1 end
+    end
+    -- a statistics entry (D.readToEnd) as a gone book
+    local function goneFromStats(e)
+        local et = os.date("*t", e.time or 0)
+        local author = e.authors and D.authorName and D.authorName((e.authors:match("^([^\n]+)")) or e.authors) or e.authors
+        return { title = e.title, author = author, md5 = e.md5, pages = e.pages, y = et.year, m = et.month, d = et.day }
     end
 
     local by = D.finishedBy()
@@ -477,11 +639,7 @@ local function computeYear(want_year)
         if ok_e and type(list) == "table" then
             ends = {}
             for _, e in ipairs(list) do
-                if e.fp then
-                    ends[e.fp] = e.time
-                elseif os.date("*t", e.time).year == t.year then
-                    extra = extra + 1
-                end
+                if e.fp then ends[e.fp] = e.time end
             end
         end
     end
@@ -525,7 +683,7 @@ local function computeYear(want_year)
             if y and y >= first_year then add(fp, y, m, d, b.excluded) end
         end
         if ok_l and type(ledger) == "table" then
-            extra = extra + (tonumber((ledger.extra or {})[t.year]) or 0)
+            su_extra = su_extra + (tonumber((ledger.extra or {})[t.year]) or 0)
         end
     elseif ok_l and type(ledger) == "table" then
         local first_year = tonumber(first_key:sub(1, 4))
@@ -542,7 +700,7 @@ local function computeYear(want_year)
             end
             if y then add(b.fp, y, m, d, b.excluded) end
         end
-        extra = extra + (tonumber((ledger.extra or {})[t.year]) or 0)
+        su_extra = su_extra + (tonumber((ledger.extra or {})[t.year]) or 0)
     else
         local seen = {}
         for _, entry in ipairs(history()) do
@@ -569,6 +727,96 @@ local function computeYear(want_year)
         end
     end
     if fixer then fixer.close() end
+
+    -- Books finished whose file is gone. KOReader's statistics keep every
+    -- book read, deleted or not, so the pages stay; the finished books must
+    -- too. Two places remember them:
+    --  * Reading Log's finished log: every book it has counted as finished,
+    --    kept when the file goes (so a book marked finished and then deleted
+    --    still counts, in the month it was finished)
+    --  * the statistics: a book read to the end whose file isn't found (a
+    --    mark can't be checked once the file is gone)
+    local log = A.get("finished_log", nil)
+    if type(log) ~= "table" then log = {} end
+    local log_changed = false
+    for _, it in ipairs(list) do
+        if not it.gone and not it.excluded then
+            local key = it.md5 or D.bookKey(it.title, it.author)
+            if key then
+                local old = log[key]
+                if not (type(old) == "table" and old.f == it.fp and old.y == it.year and old.m == it.month and old.d == it.day) then
+                    log[key] = { f = it.fp, t = it.title, a = it.author, m5 = it.md5, p = it.pages,
+                        y = it.year, m = it.month, d = it.day }
+                    log_changed = true
+                end
+            end
+        end
+    end
+    -- (the Monthly page's months from last year too)
+    for _, l in pairs(recent) do
+        for _, it in ipairs(l) do
+            if not it.gone and not it.excluded and it.year ~= t.year then
+                local key = it.md5 or D.bookKey(it.title, it.author)
+                if key and type(log[key]) ~= "table" then
+                    log[key] = { f = it.fp, t = it.title, a = it.author, m5 = it.md5, p = it.pages,
+                        y = it.year, m = it.month, d = it.day }
+                    log_changed = true
+                end
+            end
+        end
+    end
+    if log_changed then pcall(A.set, "finished_log", log) end
+    -- a gone book counts while the statistics still have it: reset its
+    -- statistics (Reading statistics > Reset statistics) and it is gone
+    -- from here too, and from the log
+    local known = D.statsBooks and D.statsBooks() or nil
+    local dropped = false
+    for key, e in pairs(log) do
+        if type(e) == "table" and e.f and not D.fileExists(e.f) then
+            local kept = not known
+                or (e.m5 and known.md5[e.m5])
+                or (type(e.t) == "string" and known.title[e.t:lower()])
+            if kept then
+                addGone({ title = e.t, author = e.a, md5 = e.m5, pages = e.p, y = e.y, m = e.m, d = e.d })
+            else
+                log[key] = nil
+                dropped = true
+            end
+        end
+    end
+    if dropped then pcall(A.set, "finished_log", log) end
+    local ok_g, all_ends = pcall(D.readToEnd)
+    if ok_g and type(all_ends) == "table" then
+        for _, e in ipairs(all_ends) do
+            if not e.fp and e.time then addGone(goneFromStats(e)) end
+        end
+    end
+    -- books whose file is gone, given a finish date in Your books (and not
+    -- counted otherwise)
+    for fp, o in pairs(overrides) do
+        if type(fp) == "string" and fp:sub(1, 5) == "gone:" and type(o) == "table" and o.finish and o.title then
+            local oy, om, od = ymdParts(o.finish)
+            if oy then addGone({ title = o.title, author = o.author, md5 = o.md5, pages = o.pages, y = oy, m = om, d = od }) end
+        end
+    end
+    -- books added by hand in Your books, in the month of their finish date
+    for _, b in ipairs(D.addedBooks()) do
+        local y, m, d = ymdParts(b.finish)
+        local bk = D.bookKey(b.title, b.author)
+        if y and m and m >= 1 and m <= 12 and not (bk and added_book[bk]) then
+            if bk then added_book[bk] = true end
+            if not (y ~= t.year and ymKey(y, m) < first_key) then
+                local fp = "added:" .. tostring(b.id)
+                _gone[fp] = { title = b.title or "?", author = b.author, genres = {}, gone = true, added = true }
+                place({ fp = fp, gone = true, added = true, year = y, month = m, day = d or 1, title = b.title or "?",
+                    author = b.author, genres = {}, pages = tonumber(b.pages) or 0 })
+            end
+        end
+    end
+    -- Simple UI's ledger counts its own gone books in its extra: those placed
+    -- here are not counted twice
+    extra = extra + math.max(0, su_extra - gone_this_year)
+
     for _, l in pairs(recent) do table.sort(l, function(a, b) return a.day > b.day end) end
     local function byDay(a, b)
         if a.month ~= b.month then return a.month > b.month end
@@ -620,10 +868,10 @@ D.year = deferred("year", {
 -- A year gone by, for the Yearly page's year switcher: worked out the same
 -- way, once per year shown (and again when the history changes).
 local _past_years = {}
-function D.yearOf(refresh, y)
+function D.yearOf(refresh, y, sync)
     local now_y = tonumber(os.date("%Y"))
     y = tonumber(y) or now_y
-    if y >= now_y then return D.year(refresh) end
+    if y >= now_y then return D.year(refresh, sync) end
     local f = _past_years[y]
     if not f then
         f = deferred("year_" .. y, {
@@ -633,7 +881,7 @@ function D.yearOf(refresh, y)
         }, function() return computeYear(y) end)
         _past_years[y] = f
     end
-    return f(refresh)
+    return f(refresh, sync)
 end
 
 --- The pages and seconds read in each month of year y, from the stats' days.
@@ -672,6 +920,7 @@ function D.setYearGoal(target)
     if tonumber(target) and tonumber(target) > 0 then
         pcall(A.host.setYearGoal, floor(tonumber(target)))
         A.epoch = A.epoch + 1
+        A.setEpoch = (A.setEpoch or 0) + 1
     end
 end
 
@@ -679,6 +928,7 @@ function D.setOtherBooks(n)
     if tonumber(n) and tonumber(n) >= 0 then
         pcall(A.host.setOtherBooks, floor(tonumber(n)))
         A.epoch = A.epoch + 1
+        A.setEpoch = (A.setEpoch or 0) + 1
     end
 end
 
@@ -692,6 +942,7 @@ function D.setDailyMinutesGoal(v)
     if tonumber(v) and tonumber(v) > 0 then
         pcall(A.host.setDailyMinutesGoal, floor(tonumber(v)))
         A.epoch = A.epoch + 1
+        A.setEpoch = (A.setEpoch or 0) + 1
     end
 end
 
@@ -723,6 +974,37 @@ local function ymdAt(t) return os.date("%Y-%m-%d", t) end
 -- the home screen, the per-minute clock redraw then costs one stat() here
 -- rather than two scans of the database.
 local function statsKey()
+    return D._statsKey()
+end
+local _stats_books = { key = nil }
+--- The books the statistics hold: { md5 = { [md5] = true }, title = {
+--- [lower-case title] = true } }, or nil without a statistics database.
+function D.statsBooks()
+    local key = statsKey()
+    if _stats_books.key == key then return _stats_books.value end
+    local l = lfs()
+    local path = statsPath()
+    if not (l and l.attributes(path, "mode") == "file") then return nil end
+    local out = { md5 = {}, title = {} }
+    local SQ3 = require("lua-ljsqlite3/init")
+    local conn = SQ3.open(path, "ro")
+    local ok = pcall(function()
+        conn:exec("PRAGMA busy_timeout=200;")
+        local stmt = conn:prepare("SELECT md5, title FROM book")
+        local row = stmt:step()
+        while row do
+            if type(row[1]) == "string" and row[1] ~= "" then out.md5[row[1]] = true end
+            if type(row[2]) == "string" and row[2] ~= "" then out.title[row[2]:lower()] = true end
+            row = stmt:step()
+        end
+        stmt:close()
+    end)
+    pcall(conn.close, conn)
+    if not ok then return nil end
+    _stats_books = { key = key, value = out }
+    return out
+end
+function D._statsKey()
     local l = lfs()
     if not l then return os.date("%Y-%m-%d") end
     local path = statsPath()
@@ -921,7 +1203,9 @@ function D.changeKey()
         local ok, dir = pcall(function() return require("datastorage"):getDataDir() end)
         hist = ok and dir and l.attributes(dir .. "/history.lua", "modification") or nil
     end
-    return table.concat({ statsKey(), tostring(hist or 0), tostring(A.epoch or 0) }, "|")
+    -- (night mode too: the cards can have other colours then)
+    local night = A.night() and ("n" .. tostring(A.nightThemeId()) .. A.nightLook()) or "d"
+    return table.concat({ statsKey(), tostring(hist or 0), tostring(A.epoch or 0), night }, "|")
 end
 
 local rawStats = deferred("stats", {
@@ -933,21 +1217,42 @@ local rawStats = deferred("stats", {
     end,
 }, loadStats)
 
+--- Streak grace (Tools > Your reading): how many days in a row can go by
+--- without reading before a streak breaks. 0 (as it comes): one whole day
+--- without reading breaks it. A streak counts the days you read; the days
+--- let off don't add to it.
+function D.streakGrace()
+    local g = math.floor(tonumber(A.get("streak_grace", 0)) or 0)
+    return math.max(0, math.min(7, g))
+end
+
+--- The longest streak in a sorted list of day numbers (with the grace):
+--- its length in days read, its first and its last day.
+function D.longestStreak(nums, grace)
+    local step = (grace or D.streakGrace()) + 1
+    local best, best_first, best_last = 0, nil, nil
+    local run, first = 0, nil
+    for i, n in ipairs(nums) do
+        if i > 1 and n - nums[i - 1] <= step then run = run + 1 else run, first = 1, n end
+        if run > best then best, best_first, best_last = run, first, n end
+    end
+    return best, best_first, best_last
+end
+
 -- Today, this week and the streaks, worked out from the raw read.
 local function deriveStats(raw)
     local days, nums = raw.days, raw.nums
     local t = os.date("*t")
     local today_n = A.dayNumber(t.year, t.month, t.day)
-    local best, run = 0, 0
-    for i, n in ipairs(nums) do
-        if i > 1 and n == nums[i - 1] + 1 then run = run + 1 else run = 1 end
-        if run > best then best = run end
-    end
+    local grace = D.streakGrace()
+    local best = D.longestStreak(nums, grace)
+    -- still going: read today, or (today not read yet) at most `grace` days
+    -- missed since the last day read
     local streak = 0
-    if #nums > 0 and (nums[#nums] == today_n or nums[#nums] == today_n - 1) then
+    if #nums > 0 and nums[#nums] >= today_n - 1 - grace then
         streak = 1
         for i = #nums - 1, 1, -1 do
-            if nums[i] == nums[i + 1] - 1 then streak = streak + 1 else break end
+            if nums[i + 1] - nums[i] <= grace + 1 then streak = streak + 1 else break end
         end
     end
     local ws = D.weekStart()
@@ -2740,7 +3045,7 @@ function D.readToEnd()
     local per = {}   -- id -> { md5, title, restart, done_after, done_any }
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
-        local stmt = conn:prepare("SELECT p.id_book, p.start_time, CAST(p.page AS REAL) / p.total_pages, b.md5, b.title, b.authors"
+        local stmt = conn:prepare("SELECT p.id_book, p.start_time, CAST(p.page AS REAL) / p.total_pages, b.md5, b.title, b.authors, b.pages"
             .. " FROM page_stat_data p JOIN book b ON b.id = p.id_book"
             .. " WHERE p.total_pages > 0 AND (CAST(p.page AS REAL) / p.total_pages >= ?"
             .. " OR CAST(p.page AS REAL) / p.total_pages < ?)"
@@ -2750,7 +3055,7 @@ function D.readToEnd()
             local id, t, frac = tonumber(row[1]), tonumber(row[2]) or 0, tonumber(row[3]) or 0
             local b = per[id]
             if not b then
-                b = { md5 = row[4], title = row[5], authors = row[6] }
+                b = { md5 = row[4], title = row[5], authors = row[6], pages = tonumber(row[7]) }
                 per[id] = b
             end
             if frac >= END_AT then
@@ -2783,7 +3088,8 @@ function D.readToEnd()
         if t then
             local md5 = type(b.md5) == "string" and b.md5 ~= "" and b.md5 or nil
             local title = type(b.title) == "string" and b.title or nil
-            local e = { fp = fileForBook(md5, title), md5 = md5, title = title, time = t }
+            local e = { fp = fileForBook(md5, title), md5 = md5, title = title, time = t,
+                authors = type(b.authors) == "string" and b.authors or nil, pages = b.pages }
             local k = merge and D.bookKey(title, b.authors) or nil
             if not k then k = "id:" .. tostring(id) end
             local o = seen[k]
@@ -3396,7 +3702,8 @@ function D.openBook(ctx, fp)
     if not D.fileExists(fp) then
         pcall(function()
             require("ui/uimanager"):show(require("ui/widget/notification"):new{
-                text = T("That file is no longer on the device"),
+                text = tostring(fp):sub(1, 6) == "added:" and T("A book you added by hand (Your books)")
+                    or T("That file is no longer on the device"),
             })
         end)
         return
@@ -3446,6 +3753,858 @@ function D.hasPlugin(name)
         if ok and UI and UI.instance and UI.instance[name] then return true end
     end
     return false
+end
+
+-- ─── a year in review ────────────────────────────────────────────────────────
+-- Everything the Year in review card says about one year, from the
+-- statistics database read straight (the figures kept for the other cards
+-- only go back to January last year) and the year's finished books.
+--
+--   days   "YYYY-MM-DD" -> { pages, secs }      hours  0..23 -> secs
+--   books  { { title, author, md5, secs } }     most read first (time)
+--   sitting { start, secs }                     the longest session
+--   firsts md5 -> { first = time, secs }        for how long each book took
+-- The year's statistics are read a step at a time, with the screen drawn
+-- between the steps, so the Year in review can show where it has got to
+-- (a big library takes a while, and a still screen looks frozen). Each step
+-- is in the log with its time.
+local function recapSteps(y)
+    local from = os.time{ year = y, month = 1, day = 1, hour = 0 }
+    local to = os.time{ year = y + 1, month = 1, day = 1, hour = 0 }
+    local function withDb(f)
+        local l = lfs()
+        local path = statsPath()
+        if not (l and l.attributes(path, "mode") == "file") then error("no statistics") end
+        local SQ3 = require("lua-ljsqlite3/init")
+        local conn = SQ3.open(path, "ro")
+        local ok, err = pcall(function()
+            conn:exec("PRAGMA busy_timeout=200;")
+            f(conn)
+        end)
+        conn:close()
+        if not ok then error(err) end
+    end
+    local by_id = {}
+    return {
+        { T("Your reading days"), function(out)
+            withDb(function(conn)
+                local function days(tbl)
+                    local stmt = conn:prepare(
+                        "SELECT dates, count(*), sum(sd) FROM ("
+                        .. " SELECT strftime('%Y-%m-%d', start_time, 'unixepoch', 'localtime') AS dates,"
+                        .. " sum(duration) AS sd FROM " .. tbl
+                        .. " WHERE start_time >= ? AND start_time < ? GROUP BY id_book, page, dates)"
+                        .. " GROUP BY dates")
+                    local row = stmt:reset():bind(from, to):step()
+                    while row do
+                        out.days[row[1]] = { pages = tonumber(row[2]) or 0, secs = tonumber(row[3]) or 0 }
+                        row = stmt:step()
+                    end
+                    stmt:close()
+                end
+                -- The days are already worked out for the other cards (back to
+                -- January last year): taken from there. Otherwise read from
+                -- the saved pages themselves, never KOReader's page_stat view,
+                -- which re-paginates every page read and on a year of reading
+                -- took minutes and all a Kobo's memory.
+                local slot = _slots.stats
+                local raw = slot and slot.value
+                if type(raw) == "table" and type(raw.days) == "table" and windowStart() <= from then
+                    local pre = string.format("%04d-", y)
+                    for d, v in pairs(raw.days) do
+                        if type(d) == "string" and d:sub(1, 5) == pre and type(v) == "table" then
+                            out.days[d] = { pages = tonumber(v.pages) or 0, secs = tonumber(v.secs) or 0 }
+                        end
+                    end
+                    A.note("Year in review: reading days from the figures already read")
+                else
+                    days("page_stat_data")
+                end
+            end)
+        end },
+        { T("The hours you read at"), function(out)
+            withDb(function(conn)
+                local stmt = conn:prepare(
+                    "SELECT CAST(strftime('%H', start_time, 'unixepoch', 'localtime') AS INTEGER), sum(duration)"
+                    .. " FROM page_stat_data WHERE start_time >= ? AND start_time < ? GROUP BY 1")
+                local row = stmt:reset():bind(from, to):step()
+                while row do
+                    local hr = tonumber(row[1])
+                    if hr and out.hours[hr] then out.hours[hr] = tonumber(row[2]) or 0 end
+                    row = stmt:step()
+                end
+                stmt:close()
+            end)
+        end },
+        { T("The books you read"), function(out)
+            withDb(function(conn)
+                -- every book read in the year: its time, pages, series, and
+                -- the first and last day it was read
+                local stmt = conn:prepare(
+                    "SELECT b.id, b.title, b.authors, b.md5, sum(p.duration) AS s, count(DISTINCT p.page),"
+                    .. " min(p.start_time), max(p.start_time), b.series FROM page_stat_data p"
+                    .. " JOIN book b ON b.id = p.id_book WHERE p.start_time >= ? AND p.start_time < ?"
+                    .. " GROUP BY p.id_book ORDER BY s DESC LIMIT 400")
+                local row = stmt:reset():bind(from, to):step()
+                while row do
+                    local a = row[3]
+                    if type(a) == "string" then a = authorName((a:match("^([^\n]+)")) or a) else a = nil end
+                    local series = type(row[9]) == "string" and row[9] ~= "N/A" and row[9] ~= "" and row[9] or nil
+                    local num
+                    if series then
+                        local name, n = series:match("^(.-)%s*#%s*([%d%.]+)%s*$")
+                        if name and name ~= "" then series, num = name, tonumber(n) end
+                    end
+                    local b = { title = row[2], author = a, md5 = row[4], secs = tonumber(row[5]) or 0,
+                        pages = tonumber(row[6]) or 0, first = tonumber(row[7]) or 0, last = tonumber(row[8]) or 0,
+                        series = series, num = num, months = {} }
+                    out.books[#out.books + 1] = b
+                    by_id[tonumber(row[1]) or -1] = b
+                    row = stmt:step()
+                end
+                stmt:close()
+                -- and their time month by month (what grew over the year)
+                stmt = conn:prepare(
+                    "SELECT id_book, CAST(strftime('%m', start_time, 'unixepoch', 'localtime') AS INTEGER), sum(duration)"
+                    .. " FROM page_stat_data WHERE start_time >= ? AND start_time < ? GROUP BY 1, 2")
+                row = stmt:reset():bind(from, to):step()
+                while row do
+                    local b = by_id[tonumber(row[1]) or -1]
+                    local m = tonumber(row[2])
+                    if b and m then b.months[m] = (b.months[m] or 0) + (tonumber(row[3]) or 0) end
+                    row = stmt:step()
+                end
+                stmt:close()
+            end)
+        end },
+        { T("When each book began"), function(out)
+            withDb(function(conn)
+                -- (only the books read in the year: the whole table is a long
+                -- read on a reader with years of statistics)
+                local stmt = conn:prepare("SELECT b.md5, min(p.start_time), sum(p.duration) FROM page_stat_data p"
+                    .. " JOIN book b ON b.id = p.id_book WHERE p.id_book IN"
+                    .. " (SELECT DISTINCT id_book FROM page_stat_data WHERE start_time >= ? AND start_time < ?)"
+                    .. " GROUP BY b.md5")
+                local row = stmt:reset():bind(from, to):step()
+                while row do
+                    if row[1] then out.firsts[row[1]] = { first = tonumber(row[2]) or 0, secs = tonumber(row[3]) or 0 } end
+                    row = stmt:step()
+                end
+                stmt:close()
+            end)
+        end },
+        { T("Your sittings"), function(out)
+            withDb(function(conn)
+                -- every sitting (reading with no break over ten minutes):
+                -- their lengths, and the longest
+                pcall(function()
+                    local q = conn:prepare(
+                        "WITH r AS (SELECT start_time AS s, duration AS d,"
+                        .. " LAG(start_time + duration) OVER (ORDER BY start_time) AS pe"
+                        .. " FROM page_stat_data WHERE start_time >= ? AND start_time < ?),"
+                        .. " g AS (SELECT s, d, CASE WHEN pe IS NULL OR s - pe > " .. SESSION_GAP .. " THEN 1 ELSE 0 END AS n FROM r),"
+                        .. " h AS (SELECT s, d, SUM(n) OVER (ORDER BY s ROWS UNBOUNDED PRECEDING) AS id FROM g)"
+                        .. " SELECT min(s), sum(d) AS t FROM h GROUP BY id")
+                    out.sittings = {}
+                    local r = q:reset():bind(from, to):step()
+                    while r do
+                        local secs = tonumber(r[2]) or 0
+                        out.sittings[#out.sittings + 1] = secs
+                        if not out.sitting or secs > out.sitting.secs then
+                            out.sitting = { start = tonumber(r[1]) or 0, secs = secs }
+                        end
+                        r = q:step()
+                    end
+                    q:close()
+                end)
+            end)
+        end },
+        { T("The books you finished"), function() D.yearOf(nil, y, true) end },
+        { T("Your books' genres and series"), function() D.recapIndex(nil, true) end },
+        { T("Your highlights"), function(out)
+            -- the books opened since the year began (not the 300 of the
+            -- Quote cards), each sidecar let go of before the next
+            local books, seen, total, looked = {}, {}, 0, 0
+            for _, e in ipairs(history()) do
+                local fp = type(e) == "table" and e.file
+                if type(fp) == "string" and not seen[fp] and (tonumber(e.time) or from) >= from then
+                    seen[fp] = true
+                    looked = looked + 1
+                    if D.fileExists(fp) then
+                        local list = D.highlightsOf(fp)
+                        if #list > 0 then
+                            books[#books + 1] = { fp = fp, list = list }
+                            total = total + #list
+                        end
+                    end
+                    if looked >= 200 then break end
+                end
+            end
+            out.hl = { books = books, total = total }
+        end },
+    }
+end
+
+-- year -> { out, step (done so far), total, label (the step running), done,
+-- failed, key (the statistics it was read from), waiters }
+local _recap_load = {}
+
+local function runRecapStep(lk)
+    local L = _recap_load[lk]
+    local y = L and L.out and L.out.year
+    if not L or L.done then return end
+    local UIManager = require("ui/uimanager")
+    local i = L.step + 1
+    local st = L.steps[i]
+    local t0 = os.clock()
+    A.note("Year in review", y, "step", i, "of", #L.steps, st[1], string.format("memory %.0f KB", collectgarbage("count")))
+    local ok, err = pcall(st[2], L.out)
+    A.note("Year in review", y, st[1], ok and "" or ("failed: " .. tostring(err)), string.format("%.2fs", os.clock() - t0),
+        string.format("memory %.0f KB", collectgarbage("count")))
+    if not ok and i == 1 then
+        -- no statistics at all
+        L.failed, L.done = true, true
+    end
+    L.step = i
+    if i >= #L.steps then L.done = true end
+    L.label = (not L.done) and L.steps[i + 1][1] or nil
+    -- (only the Recap page drawn again for a step; everything once at the end)
+    D.recapTick = (D.recapTick or 0) + 1
+    if L.done then D.gen = (D.gen or 0) + 1 end
+    -- The card is drawn again once, when all the steps are done: a redraw
+    -- in between, through Bookshelf's full-screen view, ran a Kobo out of
+    -- memory. (Each step is quick; the steps follow one another with a
+    -- moment between them for taps.)
+    if L.done then
+        -- the list taken and emptied first: a redraw that asks again must
+        -- not add to the list being gone through (in Bookshelf each redraw
+        -- hands over a new refresh, and that went on for ever)
+        local ws = L.waiters
+        L.waiters = {}
+        for _, r in ipairs(ws) do pcall(r) end
+    else
+        UIManager:scheduleIn(0.05, function() runRecapStep(lk) end)
+    end
+end
+
+--- Where reading year y has got to: nil (not started), or { step, total,
+--- label, done, failed }
+function D.recapProgress(y) return _recap_load[y] end
+
+--- Is a year in review being read step by step right now?
+function D.recapLoading()
+    for _, L in pairs(_recap_load) do if not L.done then return true end end
+    return false
+end
+
+-- The steps of a light read (last year beside this one, on the page that
+-- compares): the reading days, the books, the sittings and the books
+-- finished. Not the hours, first reads, genres or highlights.
+local LIGHT_STEPS = { 1, 3, 5, 6 }
+
+local function recapStats(refresh, y, light)
+    -- a full read of the year does for a light one too
+    local full = _recap_load[y]
+    if light and full and full.done and not full.failed then light = false end
+    local lk = light and ("light:" .. y) or y
+    local L = _recap_load[lk]
+    local key = statsKey()
+    if L and L.done and L.key ~= key and not L.again and os.time() - (L.at or 0) > 600 then
+        -- read again in the background when there has been more reading
+        -- since; the old figures stay until then
+        L.again = true
+    end
+    if not L or (L.again and L.done) then
+        local out = { year = y, days = {}, hours = {}, books = {}, firsts = {} }
+        for hr = 0, 23 do out.hours[hr] = 0 end
+        local steps = recapSteps(y)
+        if light then
+            local some = {}
+            for _, i in ipairs(LIGHT_STEPS) do some[#some + 1] = steps[i] end
+            steps = some
+        end
+        local old = L
+        L = { out = out, steps = steps, step = 0, total = #steps, label = steps[1][1], done = false, at = os.time(),
+            key = key, waiters = {}, prev = old and old.done and not old.failed and old.out or nil }
+        _recap_load[lk] = L
+        require("ui/uimanager"):scheduleIn(0.05, function() runRecapStep(lk) end)
+    end
+    -- (waiting only while it is being read: once done there is nothing to
+    -- wait for)
+    if refresh and not L.done then
+        local seen = false
+        for _, r in ipairs(L.waiters) do if r == refresh then seen = true break end end
+        if not seen then L.waiters[#L.waiters + 1] = refresh end
+    end
+    if L.done then return (not L.failed) and L.out or false, L end
+    -- still reading: last time's figures if there are any
+    return L.prev, L
+end
+
+local function dayNum(ymd)
+    local y, m, d = ymd:match("^(%d+)-(%d+)-(%d+)$")
+    if not y then return nil end
+    return floor(os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 } / 86400)
+end
+
+--- Pure: the year's figures and standouts from its statistics (st, as
+--- computeRecapStats returns) and its finished books (list of year items),
+--- with highlights (D.highlights' books) when there are any.
+function D.recapFrom(y, st, list, hl, now)
+    now = now or os.time()
+    local r = { year = y, books = #(list or {}), pages = 0, secs = 0, days_read = 0,
+        months = {}, finished = list or {} }
+    for m = 1, 12 do r.months[m] = { secs = 0, pages = 0, books = 0 } end
+    for _, it in ipairs(list or {}) do
+        local mo = r.months[it.month]
+        if mo then mo.books = mo.books + 1 end
+    end
+    local nums = {}
+    local best_day
+    for ymd, d in pairs(st and st.days or {}) do
+        local m = tonumber(ymd:sub(6, 7))
+        if m and r.months[m] then
+            r.months[m].secs = r.months[m].secs + d.secs
+            r.months[m].pages = r.months[m].pages + d.pages
+        end
+        r.pages, r.secs = r.pages + d.pages, r.secs + d.secs
+        if d.secs > 0 or d.pages > 0 then
+            r.days_read = r.days_read + 1
+            local n = dayNum(ymd)
+            if n then nums[#nums + 1] = n end
+            if not best_day or d.secs > best_day.secs then best_day = { ymd = ymd, secs = d.secs, pages = d.pages } end
+        end
+    end
+    r.best_day = best_day
+    -- the longest run of days in a row (with the streak grace)
+    table.sort(nums)
+    local best, best_start, best_end = D.longestStreak(nums)
+    r.streak = best
+    if best_end then r.streak_end = os.date("%Y-%m-%d", best_end * 86400 + 43200) end
+    if best_start then r.streak_start = os.date("%Y-%m-%d", best_start * 86400 + 43200) end
+    -- the months: the busiest and the quietest (of the ones gone by, read in)
+    local cur = os.date("*t", now)
+    local last_m = (y < cur.year) and 12 or (y == cur.year and cur.month or 0)
+    local top, low
+    for m = 1, last_m do
+        local mo = r.months[m]
+        if not top or mo.secs > r.months[top].secs then top = m end
+        if mo.secs > 0 and (not low or mo.secs < r.months[low].secs) then low = m end
+    end
+    if top and r.months[top].secs > 0 then r.top_month = top end
+    if low and low ~= r.top_month then r.low_month = low end
+    r.months_gone = last_m
+    -- the time of day
+    local hr_best, total_h = nil, 0
+    for hr = 0, 23 do
+        local v = st and st.hours and st.hours[hr] or 0
+        total_h = total_h + v
+        if v > 0 and (not hr_best or v > st.hours[hr_best]) then hr_best = hr end
+    end
+    r.top_hour = hr_best
+    r.hours = st and st.hours or nil
+    r.days = st and st.days or nil
+    -- the weekday
+    local wd = { 0, 0, 0, 0, 0, 0, 0 }
+    for ymd, d in pairs(st and st.days or {}) do
+        local n = dayNum(ymd)
+        if n then
+            local w = tonumber(os.date("%w", n * 86400 + 43200)) + 1
+            wd[w] = wd[w] + d.secs
+        end
+    end
+    local wd_best
+    for i = 1, 7 do if wd[i] > 0 and (not wd_best or wd[i] > wd[wd_best]) then wd_best = i end end
+    r.top_weekday = wd_best
+    -- books: first and last finished, the quickest and the slowest to finish
+    local sorted = {}
+    for _, it in ipairs(list or {}) do sorted[#sorted + 1] = it end
+    local function when(it) return (it.month or 0) * 100 + (it.day or 0) end
+    table.sort(sorted, function(a, b)
+        if when(a) ~= when(b) then return when(a) < when(b) end
+        return (a.title or "") < (b.title or "")
+    end)
+    r.first_book, r.last_book = sorted[1], sorted[#sorted]
+    local quick, slow
+    for _, it in ipairs(sorted) do
+        local f = it.md5 and st and st.firsts and st.firsts[it.md5]
+        if f and f.first > 0 then
+            local done = os.time{ year = it.year, month = it.month, day = it.day or 1, hour = 12 }
+            local span = floor((done - f.first) / 86400 + 0.5) + 1
+            if span >= 1 and span < 3650 then
+                local rec = { item = it, days = span, secs = f.secs }
+                if not quick or span < quick.days then quick = rec end
+                if not slow or span > slow.days then slow = rec end
+            end
+        end
+    end
+    r.quickest = quick
+    if slow and quick and slow.item ~= quick.item then r.slowest = slow end
+    -- the book read for longest this year, and the top author
+    r.most_read = st and st.books and st.books[1] or nil
+    local by_author, author_n = {}, {}
+    for _, it in ipairs(list or {}) do
+        if it.author and it.author ~= "" then
+            by_author[it.author] = (by_author[it.author] or 0) + 1
+        end
+    end
+    for name, n in pairs(by_author) do author_n[#author_n + 1] = { name = name, books = n } end
+    table.sort(author_n, function(a, b)
+        if a.books ~= b.books then return a.books > b.books end
+        return a.name < b.name
+    end)
+    if author_n[1] and author_n[1].books >= 2 then
+        r.top_author = author_n[1]
+    elseif st and st.books then
+        -- nobody with two books: the author read for longest
+        local secs = {}
+        for _, b in ipairs(st.books) do
+            if b.author and b.author ~= "" then secs[b.author] = (secs[b.author] or 0) + b.secs end
+        end
+        local best_a
+        for name, v in pairs(secs) do if not best_a or v > secs[best_a] then best_a = name end end
+        if best_a then r.top_author = { name = best_a, secs = secs[best_a] } end
+    end
+    r.sitting = st and st.sitting or nil
+    r.sittings = st and st.sittings or nil
+    -- highlights made this year, the book with most, and one of them
+    if type(hl) == "table" and type(hl.books) == "table" then
+        local prefix = tostring(y)
+        local count, best_b, pool = 0, nil, {}
+        for _, b in ipairs(hl.books) do
+            local n = 0
+            for _, h in ipairs(b.list or {}) do
+                if type(h.datetime) == "string" and h.datetime:sub(1, 4) == prefix then
+                    n = n + 1
+                    if #h.text >= 40 and #h.text <= 240 then pool[#pool + 1] = { fp = b.fp, text = h.text } end
+                end
+            end
+            count = count + n
+            if n > 0 and (not best_b or n > best_b.n) then best_b = { fp = b.fp, n = n } end
+        end
+        r.highlights = count
+        r.top_highlighted = best_b
+        -- the quote: a line from the book you highlighted most this year
+        if best_b then
+            local mine, any = {}, {}
+            for _, b in ipairs(hl.books) do
+                if b.fp == best_b.fp then
+                    for _, h in ipairs(b.list or {}) do
+                        if type(h.datetime) == "string" and h.datetime:sub(1, 4) == prefix and type(h.text) == "string" then
+                            any[#any + 1] = { fp = b.fp, text = h.text }
+                            if #h.text >= 40 and #h.text <= 240 then mine[#mine + 1] = any[#any] end
+                        end
+                    end
+                end
+            end
+            local from = #mine > 0 and mine or any
+            if #from > 0 then
+                local k = (y == cur.year) and (cur.yday or 1) or y
+                pool = from
+                r.quote = from[(k * 7919) % #from + 1]
+            end
+        end
+        -- every book highlighted this year with its count, most first, and
+        -- the count month by month
+        local hl_books, hl_months = {}, {}
+        for m = 1, 12 do hl_months[m] = 0 end
+        for _, b in ipairs(hl.books) do
+            local n = 0
+            for _, h in ipairs(b.list or {}) do
+                if type(h.datetime) == "string" and h.datetime:sub(1, 4) == prefix then
+                    n = n + 1
+                    local mo = tonumber(h.datetime:sub(6, 7))
+                    if mo and hl_months[mo] then hl_months[mo] = hl_months[mo] + 1 end
+                end
+            end
+            if n > 0 then hl_books[#hl_books + 1] = { fp = b.fp, n = n } end
+        end
+        table.sort(hl_books, function(a, b2) return a.n > b2.n end)
+        r.hl_books, r.hl_months = hl_books, hl_months
+        if #pool > 0 then
+            -- the same one all year long for a past year, a new one each day this year
+            local k = (y == cur.year) and (cur.yday or 1) or y
+            r.quote = pool[(k * 7919) % #pool + 1]
+        end
+    end
+    return r
+end
+
+--- Pure: where the year's time went, from its books read (st.books) and
+--- the library (for genres, series and files; matched by title): the
+--- genres, the authors, the series and the books with most time, and the
+--- genre that grew most over the year.
+function D.recapMore(st, lib, months_gone, finished)
+    local more = { genres = {}, authors = {}, series = {}, books = {} }
+    if not (st and st.books) then return more end
+    -- the finished books know their files: matched by their checksum first
+    local by_md5 = {}
+    for _, it in ipairs(finished or {}) do
+        if it.md5 and it.fp and not D.isGone(it.fp) then by_md5[it.md5] = it.fp end
+    end
+    local by_title, by_fp = {}, {}
+    for _, b in ipairs(lib and lib.books or {}) do
+        local k = type(b.title) == "string" and b.title:lower() or nil
+        if k and not by_title[k] then by_title[k] = b end
+        if b.fp then by_fp[b.fp] = b end
+    end
+    local total = 0
+    local half = max(1, floor((months_gone or 12) / 2))
+    local genres, authors, series = {}, {}, {}
+    local function into(tbl, key, name, b)
+        local e = tbl[key]
+        if not e then e = { name = name, secs = 0, books = 0, early = 0, late = 0, list = {}, first = b.first, last = b.last }; tbl[key] = e end
+        e.secs = e.secs + b.secs
+        e.books = e.books + 1
+        e.list[#e.list + 1] = b
+        if b.first < e.first then e.first = b.first end
+        if b.last > e.last then e.last = b.last end
+        for m, v in pairs(b.months or {}) do
+            if m <= half then e.early = e.early + v else e.late = e.late + v end
+        end
+    end
+    local early_all, late_all = 0, 0
+    for _, b in ipairs(st.books) do
+        total = total + b.secs
+        local lb = type(b.title) == "string" and by_title[b.title:lower()] or nil
+        local fp_md5 = b.md5 and by_md5[b.md5]
+        if fp_md5 and not (lb and lb.fp == fp_md5) then
+            -- the file by checksum; its metadata when the library has it
+            lb = by_fp[fp_md5]
+            if not lb then
+                local info = D.info(fp_md5)
+                lb = { fp = fp_md5, genres = info.genres or {}, series = info.series }
+            end
+        end
+        b.fp = lb and lb.fp or nil
+        if lb and lb.series then b.series, b.num = lb.series, lb.num or b.num end
+        b.genres = lb and lb.genres or {}
+        for m, v in pairs(b.months or {}) do
+            if m <= half then early_all = early_all + v else late_all = late_all + v end
+        end
+        for _, g in ipairs(b.genres) do into(genres, g:lower(), g, b) end
+        if b.author then into(authors, b.author:lower(), b.author, b) end
+        if b.series then into(series, b.series:lower(), b.series, b) end
+        if #more.books < 5 then more.books[#more.books + 1] = b end
+    end
+    more.total = total
+    more.all = st.books
+    local function sorted(tbl)
+        local list = {}
+        for _, e in pairs(tbl) do list[#list + 1] = e end
+        table.sort(list, function(a, b)
+            if a.secs ~= b.secs then return a.secs > b.secs end
+            return a.name < b.name
+        end)
+        return list
+    end
+    more.genres = sorted(genres)
+    more.authors = sorted(authors)
+    -- series: the binge is the one with most time among those with two or
+    -- more books read; the books in series order
+    local all_series = sorted(series)
+    local multi = {}
+    for _, e in ipairs(all_series) do
+        table.sort(e.list, function(a, b)
+            if (a.num or 1e9) ~= (b.num or 1e9) then return (a.num or 1e9) < (b.num or 1e9) end
+            return a.first < b.first
+        end)
+        if e.books >= 2 then multi[#multi + 1] = e end
+    end
+    more.series = #multi > 0 and multi or all_series
+    -- the genre that grew: a bigger share of the later months than of the
+    -- earlier ones, by the most, with some real time in it
+    if early_all > 0 and late_all > 0 and (months_gone or 12) >= 4 then
+        local best, gain = nil, 0
+        for i, e in ipairs(more.genres) do
+            if i > 1 and e.late >= 3600 then
+                local g = e.late / late_all - e.early / early_all
+                if g > gain + 1e-9 then best, gain = e, g end
+            end
+        end
+        if best and gain >= 0.05 then more.rising = best end
+    end
+    return more
+end
+
+-- The books' titles, genres and series for the recap, from CoverBrowser's
+-- database in one read: not the Library's count, which opens every book's
+-- sidecar for its status (a long wait on a big library, and the recap has
+-- no use for statuses). The Library's own list is used when it is there.
+D.recapIndex = deferred("recap_index", { ttl = 1800, heavy = true, sticky = true }, function()
+    local slot = _slots.library
+    if slot and type(slot.value) == "table" and slot.value.books then return slot.value end
+    local t0 = os.clock()
+    local ok_m, all_meta = pcall(A.host.libraryMeta)
+    if not (ok_m and type(all_meta) == "table") then return false end
+    A.note("Year in review: books' metadata read", string.format("%.2fs", os.clock() - t0))
+    local books = {}
+    if getmetatable(all_meta) then
+        -- (Bookshelf hands its records over one book at a time, and asking
+        -- for one has it put together its whole library's first: too much
+        -- for a Kobo on a big library. The recap only needs the books you
+        -- read, so it asks for the ones in your reading history opened
+        -- since the start of last year, each on its own.)
+        local since = os.time{ year = tonumber(os.date("%Y")) - 1, month = 1, day = 1, hour = 0 }
+        local seen = {}
+        for _, e in ipairs(history()) do
+            local fp = type(e) == "table" and e.file
+            if type(fp) == "string" and not seen[fp] and (tonumber(e.time) or since) >= since and #books < 300 then
+                seen[fp] = true
+                if not D.isGone(fp) then
+                    local info = D.info(fp)
+                    books[#books + 1] = libBook(fp, { title = info.title, authors = { info.author },
+                        genres = info.genres, series_name = info.series }, nil)
+                end
+            end
+        end
+    else
+        for fp, meta in pairs(all_meta) do
+            if type(fp) == "string" then books[#books + 1] = libBook(fp, meta, nil) end
+        end
+    end
+    A.note("Year in review:", #books, "books with metadata")
+    return { books = books }
+end)
+
+--- The year in review: D.recapFrom for year y, nil while it is read,
+--- false without statistics.
+-- Books you took out of the Year in review: key -> title (the key is the
+-- book's checksum, or its title when there is none)
+function D.recapKey(b)
+    if type(b) ~= "table" then return nil end
+    if b.md5 and b.md5 ~= "" then return b.md5 end
+    return type(b.title) == "string" and ("t:" .. b.title:lower()) or nil
+end
+function D.recapHidden()
+    local h = A.get("recap_hidden", nil)
+    return type(h) == "table" and h or {}
+end
+--- Hidden from the recap, or hidden from your stats altogether.
+function D.recapLeftOut(b)
+    return D.isHidden(b) or (D.recapHidden()[D.recapKey(b) or ""] ~= nil)
+end
+function D.recapHide(b, on)
+    local key = D.recapKey(b)
+    if not key then return end
+    local h = {}
+    for k, v in pairs(D.recapHidden()) do h[k] = v end
+    h[key] = on and (b.title or "?") or nil
+    A.set("recap_hidden", next(h) and h or nil)
+end
+
+--- Read year y again (after its statistics changed here).
+function D.recapReload(y)
+    if y then _recap_load[y] = nil; _recap_load["light:" .. y] = nil else _recap_load = {} end
+    D.gen = (D.gen or 0) + 1
+end
+
+--- Delete one book's reading statistics, as KOReader's Reset statistics
+--- per book does: its row in the statistics and all its page records. By
+--- checksum (or title, when there is none). Returns how many books matched.
+function D.deleteBookStats(md5, title)
+    local l = lfs()
+    local path = statsPath()
+    if not (l and l.attributes(path, "mode") == "file") then return 0 end
+    local SQ3 = require("lua-ljsqlite3/init")
+    local conn = SQ3.open(path)
+    local n = 0
+    local ok, err = pcall(function()
+        conn:exec("PRAGMA busy_timeout=2000;")
+        local ids = {}
+        local stmt
+        if md5 and md5 ~= "" then
+            stmt = conn:prepare("SELECT id FROM book WHERE md5 = ?")
+            local row = stmt:reset():bind(md5):step()
+            while row do ids[#ids + 1] = tonumber(row[1]); row = stmt:step() end
+            stmt:close()
+        end
+        if #ids == 0 and title then
+            stmt = conn:prepare("SELECT id FROM book WHERE title = ?")
+            local row = stmt:reset():bind(title):step()
+            while row do ids[#ids + 1] = tonumber(row[1]); row = stmt:step() end
+            stmt:close()
+        end
+        for _, id in ipairs(ids) do
+            stmt = conn:prepare("DELETE FROM page_stat_data WHERE id_book = ?")
+            stmt:reset():bind(id):step()
+            stmt:close()
+            stmt = conn:prepare("DELETE FROM book WHERE id = ?")
+            stmt:reset():bind(id):step()
+            stmt:close()
+            n = n + 1
+        end
+    end)
+    conn:close()
+    A.note("Year in review: deleted the statistics of", tostring(title), n, ok and "" or tostring(err))
+    if not ok then error(err) end
+    D.invalidate()
+    D.recapReload()
+    return n
+end
+
+-- (y or "light:"..y) -> the year worked out last, with what it came from
+local _recap_made = {}
+
+--- The year in review for year y. light: only what the page comparing
+--- with this year needs (for last year beside this one).
+function D.recap(refresh, y, light)
+    local st, L = recapStats(refresh, y, light)
+    -- (nothing else started while the year is read step by step)
+    if st == nil or (L and not L.done and not L.prev) then return nil end
+    local yr = D.yearOf(refresh, y)
+    if yr == nil then return nil end
+    light = light and L and L.out and L.out.hl == nil
+    local lib = (not light) and D.recapIndex(refresh) or nil
+    -- worked out again only when something it comes from has changed (it
+    -- was worked out on every page turned)
+    local mk = light and ("light:" .. y) or y
+    local m = _recap_made[mk]
+    local today = os.date("%Y-%m-%d")
+    if m and m.st == st and m.yr == yr and m.lib == lib and m.sepoch == A.setEpoch and m.gen == D.gen and m.day == today then
+        return m.r
+    end
+    local r = D.recapWork(y, st, yr, lib, light)
+    _recap_made[mk] = { st = st, yr = yr, lib = lib, sepoch = A.setEpoch, gen = D.gen, day = today, r = r }
+    return r
+end
+
+function D.recapWork(y, st, yr, lib, light)
+    local hl = (type(st) == "table" and st.hl) or (light and { books = {}, total = 0 }) or D.highlights(nil)
+    local list = {}
+    for _, it in ipairs(yr and yr.list or {}) do
+        if it.year == y and not it.excluded then list[#list + 1] = it end
+    end
+    if st == false and #list == 0 then return false end
+    -- the books taken out of the recap: out of its lists (the totals keep
+    -- the time read)
+    local hidden = D.recapHidden()
+    if next(hidden) or next(D.hiddenBooks()) then
+        local kept = {}
+        for _, it in ipairs(list) do if not D.recapLeftOut(it) then kept[#kept + 1] = it end end
+        list = kept
+        if st then
+            local st2 = {}
+            for k, v in pairs(st) do st2[k] = v end
+            st2.books = {}
+            for _, b in ipairs(st.books or {}) do
+                if not D.recapLeftOut(b) then st2.books[#st2.books + 1] = b end
+            end
+            st = st2
+        end
+    end
+    local r = D.recapFrom(y, st or nil, list, hl or nil)
+    -- where the time went (genres and series need the books' metadata: until
+    -- it is read, the rest is there and they come on the next draw)
+    if light then
+        r.more = { genres = {}, authors = {}, series = {}, books = {}, all = {} }
+    else
+        r.more = D.recapMore(st or nil, lib or nil, r.months_gone, list)
+        r.more_pending = lib == nil
+    end
+    return r
+end
+
+--- Every book for Tools > Reading Log > Your books: the books in KOReader's
+--- statistics (deleted ones too), the books in the reading history, and
+--- the books added by hand. Each: { key, title, author, md5, fp (the file,
+--- when it is on the device), dates_key (where its dates are kept), first,
+--- last (times read), years ({ [y] = true }), stats (in the statistics),
+--- added (its id) }.
+function D.yourBooks()
+    local out, by_md5, by_title = {}, {}, {}
+    local function yearsOf(first, last)
+        local ys = {}
+        local a = tonumber(os.date("%Y", first or last or 0))
+        local b = tonumber(os.date("%Y", last or first or 0))
+        if a and b and b >= a and b - a < 50 then for y = a, b do ys[y] = true end end
+        return ys
+    end
+    -- the files on the device, by their title (from the history) and, for
+    -- books counted as finished, by their checksum (from the finished log)
+    local fp_by_title, fp_by_md5 = {}, {}
+    for _, e in ipairs(history()) do
+        local fp = type(e) == "table" and e.file
+        if type(fp) == "string" and D.fileExists(fp) then
+            local t = D.info(fp).title
+            if type(t) == "string" and not fp_by_title[t:lower()] then fp_by_title[t:lower()] = fp end
+        end
+    end
+    local log = A.get("finished_log", nil)
+    for _, e in pairs(type(log) == "table" and log or {}) do
+        if type(e) == "table" and e.m5 and e.f and D.fileExists(e.f) then fp_by_md5[e.m5] = e.f end
+    end
+    -- the statistics
+    local l = lfs()
+    local path = statsPath()
+    if l and l.attributes(path, "mode") == "file" then
+        local SQ3 = require("lua-ljsqlite3/init")
+        local conn = SQ3.open(path, "ro")
+        pcall(function()
+            conn:exec("PRAGMA busy_timeout=500;")
+            local stmt = conn:prepare([[SELECT b.title, b.authors, b.md5, b.pages, b.last_open,
+                MIN(p.start_time), MAX(p.start_time), SUM(p.duration)
+                FROM book b LEFT JOIN page_stat_data p ON p.id_book = b.id GROUP BY b.id]])
+            local row = stmt:step()
+            while row do
+                local title = type(row[1]) == "string" and row[1] ~= "" and row[1] or nil
+                if title then
+                    local md5 = type(row[3]) == "string" and row[3] ~= "" and row[3] or nil
+                    local author = type(row[2]) == "string" and (row[2]:match("^([^\n]+)") or row[2]) or nil
+                    if author == "N/A" or author == "" then author = nil end
+                    local first, last = tonumber(row[6]), tonumber(row[7]) or tonumber(row[5])
+                    local b = { title = title, author = author, md5 = md5, pages = tonumber(row[4]),
+                        first = first, last = last, secs = tonumber(row[8]) or 0, stats = true }
+                    b.fp = (md5 and fp_by_md5[md5]) or fp_by_title[title:lower()]
+                    b.years = yearsOf(first, last)
+                    out[#out + 1] = b
+                    if md5 then by_md5[md5] = b end
+                    by_title[title:lower()] = by_title[title:lower()] or b
+                end
+                row = stmt:step()
+            end
+            stmt:close()
+        end)
+        pcall(conn.close, conn)
+    end
+    -- the reading history: books not in the statistics
+    local seen = {}
+    for _, e in ipairs(history()) do
+        local fp = type(e) == "table" and e.file
+        if type(fp) == "string" and not seen[fp] and D.fileExists(fp) then
+            seen[fp] = true
+            local info = D.info(fp)
+            local t = type(info.title) == "string" and info.title:lower() or fp
+            -- (a title that differs from the statistics': the same book by
+            -- its checksum, read from its settings file once)
+            local same = not by_title[t] and D.bookMd5 and by_md5[D.bookMd5(fp) or ""] or nil
+            if same then
+                same.fp = same.fp or fp
+            elseif not by_title[t] then
+                local b = { title = info.title, author = info.author, fp = fp, last = tonumber(e.time), years = yearsOf(e.time, e.time) }
+                out[#out + 1] = b
+                by_title[t] = b
+            end
+        end
+    end
+    -- added by hand
+    for _, a in ipairs(D.addedBooks()) do
+        local fy = ymdParts(a.finish)
+        local sy = ymdParts(a.start)
+        local ys = {}
+        if sy then ys[sy] = true end
+        if fy then ys[fy] = true end
+        local y, m, d = ymdParts(a.finish or a.start)
+        out[#out + 1] = { title = a.title or "?", author = a.author, added = a.id, pages = tonumber(a.pages),
+            years = ys, last = y and os.time{ year = y, month = m, day = d, hour = 12 } or nil }
+    end
+    for _, b in ipairs(out) do
+        b.key = b.added and ("added:" .. tostring(b.added)) or b.md5 or ("t:" .. tostring(b.title):lower())
+        -- where its dates are kept: by file, or as the finished lists name a
+        -- book whose file is gone
+        b.dates_key = b.fp or ("gone:" .. (b.md5 or D.bookKey(b.title, b.author) or tostring(b.title)))
+    end
+    return out
 end
 
 return D
