@@ -28,7 +28,7 @@ local floor, max, min = math.floor, math.max, math.min
 local tr = S.tr
 local T = A._
 
-local ELLIPSIS = "\xE2\x80\xA6"
+local ELLIPSIS = "" -- (no "…" after a button's name)
 
 local function Config() return H.try("infra/sui_config") end
 

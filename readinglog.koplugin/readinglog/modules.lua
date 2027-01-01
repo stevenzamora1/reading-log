@@ -226,6 +226,7 @@ end
 local function pageTurn(ctx)
     D.hurry(0.35)
     inkRefresh(ctx, false, true)
+    A.turnFlash()
 end
 
 -- One flashing refresh of the whole screen, now. Clears whatever ghosting
@@ -338,7 +339,7 @@ A.DASH_PAGES = {
 -- of its cards' shares; the rows then stretch to fill the page between them.
 A.DASH_WEIGHT = {
     banner = 0.13, continue = 0.355, activity = 0.24, week_rings = 0.27, month_rings = 0.40, goal = 0.24,
-    bookclub = 0.235, tbr = 0.36, tbr_year = 0.5, genres = 0.215, year_covers = 0.30, week = 0.27,
+    bookclub = 0.235, tbr = 0.36, tbr_year = 0.5, logreading = 0.3, genres = 0.215, year_covers = 0.30, week = 0.27,
     heatmap = 0.25, year_chart = 0.30, finished = 0.355, deadline = 0.27,
     longest_year = 0.36, longest_month = 0.36,
     year_time = 0.36, month_totals = 0.40, month_chart = 0.30, when_read = 0.36,
@@ -349,7 +350,7 @@ A.DASH_WEIGHT = {
 }
 -- The order cards are offered in when editing a page.
 A.DASH_CARDS = { "banner", "continue", "activity", "week_rings", "month_rings", "month_totals", "month_chart",
-                 "when_read", "goal", "pages_goal", "bookclub", "tbr", "tbr_year", "genres", "year_covers", "week", "year_chart",
+                 "when_read", "goal", "pages_goal", "bookclub", "tbr", "tbr_year", "logreading", "genres", "year_covers", "week", "year_chart",
                  "year_time", "heatmap", "finished", "longest_year", "longest_month", "finish_speed", "deadline",
                  "trends", "challenge", "forecast", "control", "device", "total_pages", "compare",
                  "library", "authors", "decades", "pick", "quote", "timeline", "calendar", "cover_week",
@@ -978,7 +979,7 @@ function Dashboard.on_tap(ctx)
 end
 
 local CHECK = "\xE2\x9C\x93 "
-local ELLIPSIS = "\xE2\x80\xA6"
+local ELLIPSIS = "" -- (no "…" after a button's name)
 
 local function cardOptions(with_none)
     local opts = {}
@@ -1291,7 +1292,7 @@ A.MODULE_ORDER = {
     -- Library
     "library", "authors", "decades", "pick", "quote", "quote2", "quote3", "quote4",
     -- Shelves and goals
-    "tbr", "tbr_year", "deadline",
+    "tbr", "tbr_year", "logreading", "deadline",
 }
 
 -- A card's height: the shape it was designed at (taller when narrow), times

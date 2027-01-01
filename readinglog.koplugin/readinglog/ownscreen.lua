@@ -30,7 +30,7 @@ local function UIManager() return require("ui/uimanager") end
 local function Device() return require("device") end
 local function Screen() return Device().screen end
 
-local ELLIPSIS = "\xE2\x80\xA6"
+local ELLIPSIS = "" -- (no "…" after a button's name)
 
 -- ════════════════════════════════════════════════════════════════════════════
 -- Box: one card (or the Dashboard) drawn at w × h

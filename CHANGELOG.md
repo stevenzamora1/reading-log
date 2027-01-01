@@ -1,5 +1,138 @@
 # Changelog
 
+## 1.6.0
+
+### Your reading, away from KOReader too
+
+- **Log a session** (#15): reading done on paper, in an audiobook or in another
+  app. The day, when you started, the time read and the pages read (or just
+  the page you reached). It counts on every card: the day's time and pages,
+  the cover calendar, goals, streaks, the months and years and the Year in
+  review. It's kept in Reading Log's own settings; KOReader's statistics
+  file is never written.
+- **Picking the book**: up to eight of your most recent books as covers,
+  then **Not on the device** (a new book, straight on to its session) and
+  **Search the device** (part of a title, author or file name, or browse
+  the folders).
+- **The session form is a card**: the book's cover and title, the day (‹ ›
+  or a date picker), **Started at** (showing when it ends), the time read
+  (− +, quick choices from 15 m to 2 h, or a picker), the pages read and the
+  page you reached.
+- **Add a book** read on paper or in another app, all on one form: a cover
+  picture of your own, title, author, pages, genre (counted in the year's
+  genres), description, status (Reading or Finished), the days you started
+  and finished it, and its sessions. Two checkboxes: a 1-minute, 1-page
+  session on its start and finish days (so the cover calendar shows it on
+  them), and **Also put it on my shelves**, which writes a small EPUB of it
+  (title, author, description, genres, cover) to a Reading Log books folder,
+  so Bookshelf and the file browser show it, with its progress and status
+  kept up to date. **Edit book** opens the same form.
+- **New module: Log reading**: + Session and + Book in a tap, with what
+  you've logged today or your last session (tap it to change it).
+- **Log a session from the cover calendar**: tap any day, an empty one too
+  (not one still to come); its card has **+ Log a session**, the form starts
+  on that day, and you're back on the day after saving.
+- All of it is in **Tools > Reading Log > Your reading**; no module needed.
+
+### Books you've read (was Your books)
+
+- **A page of its own**: a grid of covers, with Sort, Year, **Show** (all
+  books, on this device, added by hand, or no longer on the device) and
+  + Add a book; swipe or ‹ › for more.
+- **A book's page is full screen**: its cover (with Open book, or Edit book
+  for one added by hand), its time read and the years, status, Started and
+  Finished, genres and collections; Hide from stats, Hide from yearly recap
+  and Delete stats (or Remove book); + Log a session; and every session with
+  it, a page at a time.
+- **Started and Finished fill themselves in** for a book read on the
+  device: the first day you read it and the day it counted as finished,
+  marked "from your reading". Set one yourself to change it.
+- A book whose file is gone is tagged **Not on device** (was "deleted").
+
+### Past reading sessions
+
+- **A page of its own**: every sitting, KOReader's and the ones you logged,
+  back to your very first, each with its book's cover, under each day's
+  heading with the day's time and pages; most recent first or longest
+  first. **Go to a day** jumps straight to one.
+- **Change or delete any session**, KOReader's own sittings too: tap it
+  here or on a book's page (Change, Delete, Go to the book). For KOReader's
+  sittings, Reading Log keeps your version and leaves the original out of
+  its stats (KOReader's file isn't written); **Undo my change** brings it
+  back.
+- **Overlapping sessions**: saving one that overlaps another says so, since
+  the overlap would be counted twice. Sessions of the same book can be
+  **combined into one**: from the first start to the last end, each minute
+  counted once, the pages added up (Undo splits them again).
+
+### Cards
+
+- **Cover calendar: the whole year, in the card.** A Year button turns the
+  card into the year: its pages, books and time along the top, then a row a
+  month with the covers of the books finished in it, ‹ › through the years.
+  Tap a month for its books as cards. The card's settings can open it on
+  the year.
+- **Reading trends: tap a trend** for a chart of its year week by week
+  (books finished: month by month) with the last 90 days' average and the
+  year's, what it means, and arrows through the others. Without 90 days
+  yet, the chart of what there is, with a note.
+- **A month's books as cards** (TBR year, Book club's whole year): the
+  cover, title, author, status, how far you are (or when you finished it)
+  and its pages. Buttons: Status, Remove (takes it out of the month) and
+  Choose books.
+- **Choosing a month's books shows the covers** (TBR year, Book club's
+  whole year): a full page of them, a month at a time (‹ ›). Tap a cover to
+  put it in the month or take it out; a chosen one is framed and ticked. On
+  the TBR year, each book has its month under it; on the Book club, a book
+  picked for another month says which. Swipe for more covers.
+- **TBR year: finished books stay in their month**, ticked, even after
+  leaving the collection; choosing a month's books shows them too, and the
+  same goes for a Book club's picks. Books with no month come first.
+- **Show all**: a card of books you go through one at a time (a year's
+  goal, a month, a day of the cover calendar) has **Show all N books** at
+  the top: their covers as a grid, a page at a time. Tap one to go back to
+  it, one at a time.
+
+### Menus and screens
+
+- **Tools > Reading Log, tidied**: **Your reading** (Log a session, Add a
+  book, Books you've read, Past reading sessions, Count each book once, when
+  a book counts as finished), **Streaks and weeks** (Streak grace, Week
+  starts on) and **Screens and modules** (Full refresh on page change,
+  Bookshelf progress bars in my style, Duplicate modules).
+- **Full refresh on page change** (#14): a full refresh when the Dashboard
+  changes page, every page or every 2 or 3, to clear the traces colour
+  screens leave behind. Off as it comes.
+- **Screenshots work over Reading Log's own screens** (the forms, the full
+  pages, a day of the cover calendar): two fingers on opposite corners, or a
+  swipe from corner to corner.
+- **No more "…"** after the names of buttons and menu items.
+- **Choosing a file takes a tap** (a cover picture, a Control centre
+  picture, a book from Browse folders); a long-press still works.
+
+### Year goals, year by year
+
+- **Each year keeps its own goal.** This year's is still Simple UI's or
+  Bookshelf's; Reading Log remembers it for the year, so changing it no
+  longer changes the years before. The Year goal card's settings have one
+  row, **Goals for past years**: a year at a time (‹ 2026: 40 books ›),
+  back as far as the Yearly page goes; tap the year to change its goal.
+- **The Year goal card follows the Yearly page**: step back a year and it
+  shows that year's books against that year's goal ("Goal reached" or
+  "N books short"), or "No goal set for that year". So does the Dashboard's
+  small goal, and the Year in review shows each year's own goal.
+- **Tap the Year goal card** for that year's books as cards, newest first,
+  with the day each was finished (only its collection's, for a collection
+  goal), or all of them at once with Show all. Its tap setting now says so
+  (it said "nothing").
+- **Finish speed follows the Yearly page** too.
+
+### Fixed
+
+- In the Year in review, tapping the Longest sitting tile did nothing (and
+  logged an error).
+- A day's card on the cover calendar gives its memory back when it closes.
+
 ## 1.5.3
 
 - **Bookshelf progress bars in your style.** Tools > Reading Log > Bookshelf

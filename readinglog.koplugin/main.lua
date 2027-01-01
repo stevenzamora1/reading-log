@@ -521,8 +521,8 @@ local function panelMenu()
         end
         local icons = {
             { text = _("Glyph"), sub_item_table = glyphs },
-            { text = _("KOReader's icons") .. "\xE2\x80\xA6", keep_menu_open = true, callback = koIcons },
-            { text = _("A picture of your own (PNG, JPEG, SVG)") .. "\xE2\x80\xA6", keep_menu_open = true, callback = picture },
+            { text = _("KOReader's icons"), keep_menu_open = true, callback = koIcons },
+            { text = _("A picture of your own (PNG, JPEG, SVG)"), keep_menu_open = true, callback = picture },
             {
                 text_func = function()
                     local name = e.image and (e.image:match("([^/]+)$") or e.image)
@@ -812,7 +812,7 @@ function ReadingLog:addToMainMenu(menu_items)
 
     -- Styles and colours: the style, its accents, and the styles to download
     items[#items + 1] = {
-        text = _("Styles and colours") .. "\xE2\x80\xA6",
+        text = _("Styles and colours"),
         enabled_func = function() return stylesKit() ~= nil end,
         callback = function()
             local A = stylesKit()
@@ -820,21 +820,39 @@ function ReadingLog:addToMainMenu(menu_items)
         end,
     }
 
-    -- Your reading: what counts, the dates, the week
+    -- Your reading: log it, add a book, look back; and how books count
+    local function kitCall(name, ...)
+        local A = anyKit()
+        if A and A.S and A.S[name] then A.S[name](...) end
+    end
     items[#items + 1] = {
         text = _("Your reading"),
         sub_item_table_func = function()
-            local finished = getShared("finished_by", "marked")
-            if finished ~= "read" and finished ~= "either" then finished = "marked" end
             return {
                 {
-                    text = _("A book counts as finished when"),
-                    sub_item_table = {
-                        radio("finished_by", "marked", _("Marked finished"), "marked"),
-                        radio("finished_by", "read", _("Read to the end"), "marked"),
-                        radio("finished_by", "either", _("Either"), "marked"),
-                    },
-                    help_text = _("Marked finished: the way your home screen counts finished books, on the day it was marked. Read to the end: the reading statistics show you reached the last 1% of the book, on the day you got there, marked or not. Either: one or the other."),
+                    text = _("Log a session"),
+                    help_text = _("Log reading done away from KOReader (a paper book, an audiobook, another app): the book, the day, the time and the pages read. It counts on every card, and never touches KOReader's own statistics."),
+                    keep_menu_open = true,
+                    callback = function() kitCall("logSession", nil) end,
+                },
+                {
+                    text = _("Add a book"),
+                    help_text = _("Add a book read on paper or in another app: its title, author and pages, then whether you're reading it or finished it. It counts on every card."),
+                    keep_menu_open = true,
+                    callback = function() kitCall("addBook", nil) end,
+                },
+                {
+                    text = _("Books you've read"),
+                    help_text = _("Every book you've read (deleted ones too) and the books you add by hand: A to Z or most recent first, all years or one. A book's page sets when you started and finished it, its logged sessions, hides it from your stats or from the Year in review, or deletes its statistics."),
+                    keep_menu_open = true,
+                    callback = function() kitCall("yourBooks", nil) end,
+                },
+                {
+                    text = _("Past reading sessions"),
+                    help_text = _("Every sitting: KOReader's, a book at a time, and the ones you logged. Most recent first, by day, or the longest first. A logged one opens to change or delete it."),
+                    keep_menu_open = true,
+                    callback = function() kitCall("pastSessions", nil) end,
+                    separator = true,
                 },
                 {
                     text = _("Count each book once"),
@@ -846,40 +864,82 @@ function ReadingLog:addToMainMenu(menu_items)
                     help_text = _("KOReader's reading statistics can have the same book twice, when its file changed (Calibre rewrote its metadata, a new download, a converted copy, statistics from another reader). With this on, a book with the same title and author counts once, so it isn't finished twice. Turn it off if you have different books with the same title and author."),
                 },
                 {
-                    text = _("Streak grace"),
+                    text = _("A book counts as finished when"),
                     sub_item_table = {
-                        radio("streak_grace", 0, _("Off"), 0),
-                        radio("streak_grace", 1, _("1 day"), 0),
-                        radio("streak_grace", 2, _("2 days"), 0),
-                        radio("streak_grace", 3, _("3 days"), 0),
+                        radio("finished_by", "marked", _("Marked finished"), "marked"),
+                        radio("finished_by", "read", _("Read to the end"), "marked"),
+                        radio("finished_by", "either", _("Either"), "marked"),
                     },
-                    help_text = _("How many days in a row you can go without reading before your streak breaks. Off: one whole day without reading breaks it. 1 day: you can skip a day and keep it. A streak counts the days you read; days skipped within the grace don't add to it. Used by every streak: the streak cards, the reader panel and the Year in review."),
-                },
-                {
-                    text = _("Week starts on"),
-                    sub_item_table = {
-                        radio("week_start", 0, _("Follow KOReader"), 0),
-                        radio("week_start", 2, _("Monday"), 0),
-                        radio("week_start", 1, _("Sunday"), 0),
-                    },
-                },
-                {
-                    text = _("Your books") .. "\xE2\x80\xA6",
-                    help_text = _("Every book you've read (deleted ones too) and the books you add by hand: A to Z or most recent first, all years or one. A book's page sets when you started and finished it, hides it from your stats or from the Year in review, or deletes its statistics. Add a book read on paper or another reader to count it too."),
-                    keep_menu_open = true,
-                    callback = function()
-                        local A = anyKit()
-                        if A and A.S and A.S.yourBooks then A.S.yourBooks(nil) end
-                    end,
+                    help_text = _("Marked finished: the way your home screen counts finished books, on the day it was marked. Read to the end: the reading statistics show you reached the last 1% of the book, on the day you got there, marked or not. Either: one or the other."),
                 },
             }
         end,
+    }
+    -- Streaks and weeks: how the days are counted
+    items[#items + 1] = {
+        text = _("Streaks and weeks"),
+        sub_item_table = {
+            {
+                text = _("Streak grace"),
+                sub_item_table = {
+                    radio("streak_grace", 0, _("Off"), 0),
+                    radio("streak_grace", 1, _("1 day"), 0),
+                    radio("streak_grace", 2, _("2 days"), 0),
+                    radio("streak_grace", 3, _("3 days"), 0),
+                },
+                help_text = _("How many days in a row you can go without reading before your streak breaks. Off: one whole day without reading breaks it. 1 day: you can skip a day and keep it. A streak counts the days you read; days skipped within the grace don't add to it. Used by every streak: the streak cards, the reader panel and the Year in review."),
+            },
+            {
+                text = _("Week starts on"),
+                sub_item_table = {
+                    radio("week_start", 0, _("Follow KOReader"), 0),
+                    radio("week_start", 2, _("Monday"), 0),
+                    radio("week_start", 1, _("Sunday"), 0),
+                },
+            },
+        },
     }
     items[#items + 1] = {
         text = _("Reader panel"),
         sub_item_table_func = panelMenu,
     }
-    items[#items + 1] = {
+    -- Screens and modules: how the screens refresh, Bookshelf's bars, copies
+    -- of cards
+    local screen_items = {}
+    -- a flash when the Dashboard changes page, against colour-screen ghosting
+    local function flashEvery()
+        local St = store()
+        if not St then return nil end
+        local ok, v = pcall(St.get, "dash_flash_every")
+        return ok and tonumber(v) or nil
+    end
+    local FLASH = { { nil, _("Off") }, { 1, _("Every page") }, { 2, _("Every 2 pages") }, { 3, _("Every 3 pages") } }
+    screen_items[#screen_items + 1] = {
+        text_func = function()
+            local now = flashEvery()
+            for _i, o in ipairs(FLASH) do
+                if o[1] == now then return _("Full refresh on page change") .. ": " .. o[2] end
+            end
+            return _("Full refresh on page change")
+        end,
+        help_text = _("A full screen refresh (a flash) when the Dashboard changes page, by a tab, a swipe or the month arrows. It clears the traces of the last page that colour screens tend to leave. Every page is cleanest; every 2 or 3 pages flashes less."),
+        sub_item_table_func = function()
+            local out = {}
+            for _i, o in ipairs(FLASH) do
+                out[#out + 1] = {
+                    text = o[2],
+                    radio = true,
+                    checked_func = function() return flashEvery() == o[1] end,
+                    callback = function()
+                        local St = store()
+                        if St then pcall(St.set, "dash_flash_every", o[1]) end
+                    end,
+                }
+            end
+            return out
+        end,
+    }
+    screen_items[#screen_items + 1] = {
         text = _("Bookshelf progress bars in my style"),
         help_text = _("Draws Bookshelf's progress bars (the %bar in its home-screen lines) in the style of your Reading Log cards: hearts for Cute, segments for Cyber, a brass rule for Dark Academia, paw prints for Dachshund and so on, in your accent colours. Raise the bar's height in Bookshelf's line editor (around 200%) so the pictures have room. A single line can also use it: set its bar style to \"Reading Log\"."),
         checked_func = barsOn,
@@ -905,7 +965,7 @@ function ReadingLog:addToMainMenu(menu_items)
         local v = St and tonumber(select(2, pcall(St.get, "dup_" .. d.base)))
         return math.max(1, math.min(d.max, math.floor(v or d.default)))
     end
-    items[#items + 1] = {
+    screen_items[#screen_items + 1] = {
         text = _("Duplicate modules"),
         help_text = _("Have more than one of a card, each with settings of its own: two Book club cards, each with its own collection and book of the month, or Decades for two collections. The copies are offered in the card lists of the Dashboard, Simple UI and Bookshelf. KOReader needs a restart for the lists to change."),
         sub_item_table_func = function()
@@ -938,6 +998,10 @@ function ReadingLog:addToMainMenu(menu_items)
         separator = true,
     }
 
+    items[#items + 1] = {
+        text = _("Screens and modules"),
+        sub_item_table = screen_items,
+    }
     -- About and updates
     local function about()
         local meta_ok, meta = pcall(dofile, DIR .. "/_meta.lua")
@@ -1008,7 +1072,7 @@ Ring designs and the dashboard idea: u/fishnoogz on Reddit.]],
                 separator = true,
             },
             {
-                text = _("Diagnostics") .. "\xE2\x80\xA6",
+                text = _("Diagnostics"),
                 enabled_func = function() return kit() ~= nil end,
                 keep_menu_open = true,
                 callback = function()

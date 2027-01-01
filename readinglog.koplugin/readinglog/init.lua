@@ -39,7 +39,23 @@ its box with a rounded panel and draws on that.
 local HOST_KIND = ...
 if HOST_KIND ~= "bookshelf" then HOST_KIND = "simpleui" end
 
-local A = { VERSION = "1.5.3", NAME = "Reading Log" }
+local A = { VERSION = "1.6.0", NAME = "Reading Log" }
+
+-- Tools > Reading Log > Full refresh on page change: a flashing refresh of
+-- the whole screen when the Dashboard changes page (every page, or every 2nd
+-- or 3rd), to clear the ghosting colour screens leave between pages.
+function A.turnFlash()
+    local every = tonumber(A.get and A.get("dash_flash_every", nil))
+    if not every or every < 1 then return end
+    A.state = A.state or {}
+    A.state.turn_count = (A.state.turn_count or 0) + 1
+    if A.state.turn_count % every ~= 0 then return end
+    pcall(function()
+        if A.count then A.count("flashes") end
+        -- merged with the page's own update: it flashes once, with the new page
+        require("ui/uimanager"):setDirty(nil, "full")
+    end)
+end
 A.HOST_KIND = HOST_KIND
 A.HOST = HOST_KIND == "bookshelf" and "Bookshelf" or "Simple UI"
 
@@ -2686,6 +2702,40 @@ function A.dayView()
         if not _dayview then A.log("day view could not be loaded:", r) end
     end
     return _dayview
+end
+
+-- A card over the screen that draws its own content (sheet.lua): a trend's
+-- chart, the Log a session form. function(o) -> the sheet, or false.
+local _sheet
+function A.sheet()
+    if _sheet == nil then
+        local ok, r = pcall(part, "sheet")
+        _sheet = (ok and type(r) == "function") and r or false
+        if not _sheet then A.log("sheet could not be loaded:", r) end
+    end
+    return _sheet
+end
+
+--- KOReader's screenshot, for Reading Log's own full-screen cards (they
+--- cover KOReader's gestures): two fingers on opposite corners, or a swipe
+--- from corner to corner. ges: the gesture; true if it was one.
+function A.isScreenshotGesture(ges)
+    if type(ges) ~= "table" then return false end
+    local Screen = A.screen()
+    local diag = math.sqrt(Screen:getWidth() ^ 2 + Screen:getHeight() ^ 2)
+    local far = (ges.distance or ges.span or 0) >= diag - Screen:scaleBySize(200)
+    if ges.ges == "two_finger_tap" then return far end
+    local d = ges.direction
+    return far and (d == "northeast" or d == "northwest" or d == "southeast" or d == "southwest")
+end
+function A.screenshot()
+    local ok, Shot = pcall(require, "ui/widget/screenshoter")
+    if not ok then return end
+    local shot = Shot:new{ prefix = "ReadingLog", ui = {} }
+    pcall(function() require("util").makePath(shot:getScreenshotDir()) end)
+    local done, err = pcall(shot.onScreenshot, shot)
+    if not done then A.log("screenshot failed:", err) end
+    return true
 end
 
 -- The Cyber look's drawing lives in cyber.lua, read the first time a card

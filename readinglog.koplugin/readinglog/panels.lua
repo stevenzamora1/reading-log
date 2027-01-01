@@ -1111,7 +1111,7 @@ end
 -- ════════════════════════════════════════════════════════════════════════════
 
 P.goal = {
-    does = T("nothing"),
+    does = T("shows the year's books"),
     title = T("Year goal"), tone = "wine", ratio = 0.61, ratio_narrow = 0.61,
     summary = T("Books finished this year against your goal. Works offline."),
 }
@@ -1530,13 +1530,16 @@ function P.goal.build(env)
     local s = strip and min(h / 200, w / 620) or min(w / 546, h / 335)
     local px, fpx = scaler(s, env.ts)
     local c = card(env, s)
-    -- the goal is always this year's, whichever year the Yearly page shows
-    local yr = env.sample and yearFor(env) or D.year(env.refresh)
+    -- the year the Yearly page shows (this one unless stepped back), with
+    -- that year's goal
+    local yr = yearFor(env)
     -- a goal for one collection: only its books count, against the card's own number
     local coll_name = (not env.sample) and env.cfg("coll", nil) or nil
     local coll_set, coll_n = D.collectionSet(coll_name)
     if coll_set and yr then yr = A.yearIn(yr, coll_set) end
     local t = os.date("*t")
+    local vy, current = A.viewYear()
+    if env.sample then vy, current = t.year, true end
     local pad = px(32)
     local jar = jarOn()
     local CYt = not jar and cyLook("goal_look", "terminal")
@@ -1548,25 +1551,51 @@ function P.goal.build(env)
     if ACg and strip then strip_jw = floor(min((h - px(24)) / 2.7, w * 0.09) * 2.4) + px(30) end
     if (jar or PG) and strip then strip_jw = min(floor((h - px(30)) * 0.72), floor(w * 0.16)) + px(30) end
     if CYs and strip then strip_jw = min(floor((h - px(34)) * 1.2), floor(w * 0.22)) + px(30) end
-    local t_label = c:label(tostring(t.year) .. T(" goal"), fpx(22), pad + strip_jw, px(22), { bold = true, caps = true, color = tone.accent })
+    local t_label = c:label(tostring(vy) .. T(" goal"), fpx(22), pad + strip_jw, px(22), { bold = true, caps = true, color = tone.accent })
     if coll_set then
         local t_coll = c:text(D.collectionLabel(coll_name), fpx(21), { bold = true, color = tone.muted,
             max_w = max(1, w - 2 * pad - strip_jw - t_label.w - px(16)) })
         if t_coll.w > px(30) then c:put(t_coll, w - pad, px(22) + t_label.base, "r", "base") end
     end
 
-    local target, other = D.yearGoal()
+    local target, other = D.yearGoalFor(vy)
     if env.sample then target, other = 36, 0 end
     if coll_set then target, other = A.collGoal(env.cfg, coll_n), 0 end
-    local done = (yr and yr.total or 0) + other
+    local done = (yr and yr.total or 0) + (other or 0)
+
+    -- a year gone by with no goal kept for it: its books, and no goal (as
+    -- the number look lays it out, the note where the pill would be)
+    if not target then
+        local top0 = px(22) + t_label.h
+        local big_px = fpx(strip and 120 or 150)
+        local big = c:text(yr and tostring(done) or "\xE2\x80\xA6", big_px, { bold = true, color = tone.fg })
+        local note_h = fpx(56)
+        local note_y = strip and floor((h - note_h) / 2) or (h - px(26) - note_h)
+        local band_bottom = strip and (h - px(10)) or note_y
+        local by = top0 + floor((band_bottom - top0 - big.h) / 2) - round(big.h * 0.02)
+        c:put(big, pad - round(big_px * 0.04), by)
+        local t_of = c:text(done == 1 and T("book read") or T("books read"), fpx(28), { color = tone.accent2 })
+        local ox = pad + big.w + px(16)
+        if ox + t_of.w <= w - pad then c:put(t_of, ox, by + big.base - round(big_px * 0.02), "l", "base") end
+        local nx = strip and floor(w * 0.52) or pad
+        local t_no = c:text(T("No goal set for that year"), fpx(24), { bold = true, color = tone.muted, max_w = w - pad - nx })
+        local t_hint = c:text(T("Set one in the card's settings"), fpx(19), { color = tone.muted, max_w = w - pad - nx })
+        local ny = note_y + floor((note_h - t_no.h - t_hint.h) / 2)
+        c:put(t_no, nx, ny); c:put(t_hint, nx, ny + t_no.h)
+        if not env.sample then c:region("books", 0, 0, w, h) end
+        return c
+    end
 
     local status
     local yday = tonumber(os.date("%j"))
     local leap = (t.year % 4 == 0 and (t.year % 100 ~= 0 or t.year % 400 == 0))
-    local expected = target * yday / (leap and 366 or 365)
+    -- (a year gone by: all of it, so it's reached or short)
+    local expected = current and (target * yday / (leap and 366 or 365)) or target
     local diff = done - expected
     if not yr then
         status = "\xE2\x80\xA6"
+    elseif not current and done < target then
+        status = A.plural(target - done, "book", "books") .. T(" short")
     elseif done > target then
         status = A.tr("Goal reached, +%1", done - target)
     elseif done >= target then
@@ -1603,7 +1632,8 @@ function P.goal.build(env)
         end
         terminalGoal(env, c, CYt, px, fpx, pad, top + px(8), w - 2 * pad, h - px(22),
             { done = done, target = target, known = yr and true or false, status = st, status_color = st_col,
-              files = files, year = t.year })
+              files = files, year = vy })
+        if not env.sample then c:region("books", 0, 0, w, h) end
         return c
     end
     -- the jar on the left, everything else beside it
@@ -1686,6 +1716,8 @@ function P.goal.build(env)
         local t_st = c:text(status, size, { bold = true, caps = CYs and true or nil, color = ink, max_w = pill_w - px(30) })
         c:put(t_st, pill_x + pill_w / 2, pill_y + pill_h / 2, "c", "mid")
     end
+    -- tap: the year's books
+    if not env.sample then c:region("books", 0, 0, w, h) end
     return c
 end
 
@@ -2920,12 +2952,15 @@ function P.finish_speed.build(env)
     local c = card(env, s)
     local period = env.cfg("period", "year")
     local rows
-    if env.sample then rows = SPEED_SAMPLE else rows = D.finishSpeeds(env.refresh, period) end
+    -- the year the Yearly page shows (this one unless stepped back)
+    local vy, current = A.viewYear()
+    if env.sample then vy, current = tonumber(os.date("%Y")), true end
+    if env.sample then rows = SPEED_SAMPLE else rows = D.finishSpeeds(env.refresh, period, vy) end
     if rows == false then
         return emptyState(env, c, s, T("Finish speed"), T("No reading statistics"), T("Turn on KOReader's Reading statistics plugin."))
     end
     local pad = px(28)
-    local when = period == "12m" and T("Last 12 months") or tostring(os.date("*t").year)
+    local when = period == "12m" and T("Last 12 months") or tostring(vy)
     local t_head = c:label(T("Finish speed"), fpx(22), pad, px(22), { bold = true, caps = true, color = tone.accent })
     local t_when = c:text(when, fpx(21), { bold = true, color = tone.muted })
     if pad + t_head.w + px(16) + t_when.w <= w - pad then
@@ -2934,7 +2969,8 @@ function P.finish_speed.build(env)
     local top = px(22) + t_head.h + px(14)
     if not rows then return c end
     if #rows == 0 then
-        local msg = period == "12m" and T("Nothing finished in the last 12 months") or T("Nothing finished this year yet")
+        local msg = period == "12m" and T("Nothing finished in the last 12 months")
+            or (current and T("Nothing finished this year yet")) or A.tr(T("Nothing finished in %1"), vy)
         c:label(msg, fpx(24), w / 2, top + (h - top) / 2, { anchor = "c", valign = "mid", color = tone.muted, max_w = w - 2 * pad })
         return c
     end
@@ -4031,22 +4067,74 @@ function P.bookclub.tapYear(env, region)
     local when = os.time{ year = kept.y, month = m, day = 15, hour = 12 }
     local S = A.S
     if #picks == 0 then return A.clubPicks(env.ctx, env, function() end, offset) end
-    S.open(env.ctx, A.date("%B", when) .. " " .. kept.y, function(api)
-        local rows = {}
-        for _, b in ipairs(picks) do
-            local state = b.finished and ("  \xC2\xB7  " .. T("Finished"))
-                or ((b.pct or 0) > 0 and string.format("  \xC2\xB7  %d%%", floor(b.pct * 100 + 0.5)) or "")
-            rows[#rows + 1] = { { text = (b.title or "?") .. state, callback = function()
-                api.close()
-                if b.fp then D.openBook(env.ctx, b.fp) end
-            end } }
-        end
-        rows[#rows + 1] = { { text = T("Choose this month's books") .. "\xE2\x80\xA6", callback = function()
-            api.close()
-            A.clubPicks(env.ctx, env, function() end, offset)
-        end } }
-        return rows
-    end)
+    -- the month's books as cards, like a day of the cover calendar: cover,
+    -- title, author, status and progress; arrows go through them
+    local view = A.dayView and A.dayView()
+    if not view then return A.clubPicks(env.ctx, env, function() end, offset) end
+    local key = string.format("%04d-%02d", kept.y, m)
+    local entries = {}
+    for k, b in ipairs(picks) do
+        local info = b.fp and D.info(b.fp) or {}
+        local _, _, pages = D.progress(b.fp)
+        entries[k] = { fp = b.fp, title = b.title or info.title, author = info.author,
+            pct = b.finished and 1 or (b.pct or 0), finished = b.finished, pages = tonumber(pages) }
+    end
+    -- the month card (and the home screen under it) drawn again with the new picks
+    local function refreshCard()
+        A.epoch = (A.epoch or 0) + 1
+        D.gen = (D.gen or 0) + 1
+        if D.invalidate then pcall(D.invalidate) end
+        if A.host and A.host.repaint then pcall(A.host.repaint, env.ctx)
+        elseif env.refresh then pcall(env.refresh) end
+    end
+    view(env.ctx, key, entries, {
+        header = A.date("%B", when) .. " " .. kept.y,
+        cells = function(e)
+            local first
+            if e.finished then
+                -- when it was finished (its status already says Finished)
+                local d = e.fp and D.finishedOn(e.fp)
+                local fy, fm, fd
+                if type(d) == "string" then fy, fm, fd = d:match("^(%d+)-(%d+)-(%d+)") end
+                if type(d) == "number" then local tt = os.date("*t", d); fy, fm, fd = tt.year, tt.month, tt.day end
+                if fy then
+                    local ft = os.time{ year = tonumber(fy), month = tonumber(fm), day = tonumber(fd), hour = 12 }
+                    first = { A.date("%b", ft) .. " " .. tonumber(fd), T("Finished") }
+                else
+                    first = { "100%", T("Read so far") }
+                end
+            else
+                first = { (e.pct or 0) > 0 and (floor(e.pct * 100 + 0.5) .. "%") or "0%", T("Read so far") }
+            end
+            local cells = { first }
+            if e.pages and e.pages > 0 then cells[#cells + 1] = { A.thousands(e.pages), T("Pages") } end
+            return cells
+        end,
+        actions = {
+            { T("Remove"), danger = true, function(e, v)
+                local all = env.cfg("picks", nil)
+                local copy = {}
+                for k, l in pairs(type(all) == "table" and all or {}) do copy[k] = l end
+                local list = {}
+                for _, fp in ipairs(type(copy[key]) == "table" and copy[key] or {}) do
+                    if fp ~= e.fp then list[#list + 1] = fp end
+                end
+                copy[key] = (#list > 0) and list or nil
+                env.setcfg("picks", copy)
+                refreshCard()
+                -- the next book of the month, or close when none is left
+                table.remove(v.list, v.i)
+                if #v.list == 0 then return v:close() end
+                v.i = math.min(v.i, #v.list)
+                v.grid = v.grid and #v.list > 1
+                v:redraw()
+            end },
+            { T("Choose books"), function(_, v)
+                v:close()
+                A.clubPicks(env.ctx, env, function() end, offset)
+            end },
+        },
+    })
 end
 
 -- ─── TBR year: the books you mean to read, laid out month by month ─────────
@@ -5618,6 +5706,8 @@ function P.trends.build(env)
             else
                 c:rrect(x, ty, tw, th, min(px(24), floor(tile_h / 3)), tile_bg)
             end
+            c._trend_tiles = c._trend_tiles or {}
+            c._trend_tiles[#c._trend_tiles + 1] = { "trend:" .. it.id, x, ty, tw, th }
             local k = tile_h / base_h
             local r = floor(tile_h * 0.27)
             local col = (it.group == "more") and tone.muted or colour[it.id]
@@ -5687,11 +5777,229 @@ function P.trends.build(env)
         local n_rows = math.ceil(#g.items / L.per)
         y = y + n_rows * L.th + (n_rows - 1) * gap + gap + px(4)
     end
+    -- each trend tapped: its chart (A.trendView)
+    if not env.sample then
+        A.state["trends_list_" .. tostring(env.name or "trends")] = list
+        for _, rg in ipairs(c._trend_tiles or {}) do c:region(rg[1], rg[2], rg[3], rg[4], rg[5]) end
+    end
     return c
 end
 
-function P.trends.tap(env)
+function P.trends.tap(env, region)
+    local id = type(region) == "string" and region:match("^trend:(.+)$")
+    local list = A.state["trends_list_" .. tostring(env.name or "trends")]
+    if id and type(list) == "table" then
+        for i, it in ipairs(list) do
+            if it.id == id then return A.trendView(env, list, i) end
+        end
+    end
     D.dispatch(env.cfg("tap", "reading_progress"))
+end
+
+-- A trend tapped: a card over the screen with what it means, its year week
+-- by week (books: month by month) with the last 90 days' average and the
+-- year's, the two figures, arrows through the other trends, and a button for
+-- KOReader's reading progress. With too little history yet: the chart of
+-- what there is, and a note.
+function A.trendView(env, list, i)
+    local sheet = A.sheet and A.sheet()
+    if not sheet then return D.dispatch(env.cfg("tap", "reading_progress")) end
+    local tone = A.tone("ink")
+    local cols = trendColours(env.tone or tone)
+    local colour = {}
+    for k, def in ipairs(D.TREND_DEFS) do colour[def.id] = cols[k] end
+    local function chevron(c, cx, cy, r, dir, lw, col)
+        c:polyline({ cx - dir * r * 0.5, cy - r, cx + dir * r * 0.5, cy, cx - dir * r * 0.5, cy + r }, lw, col)
+    end
+    local function draw(self, w)
+        local s = w / 900
+        local function px(v) return max(1, floor(v * s + 0.5)) end
+        local it = list[self.i]
+        local n = #list
+        local muted = tone.muted or A.mix(tone.fg, tone.bg, 0.45)
+        local rule = A.mix(tone.fg, tone.bg, 0.8)
+        local col = colour[it.id] or tone.accent
+        local pad = px(34)
+        local head_h = px(96)
+        local chart_h = px(420)
+        local stats_h = px(170)
+        local pager_h = n > 1 and px(100) or 0
+        local act_h = px(110)
+        -- what it means, in a sentence (and its hint, when it's down)
+        local line, hint
+        local fmt = function(v) return trendValue(it, v) .. " " .. it.unit end
+        if it.group == "more" then
+            line = T("Still needs more data for a full 90-day average")
+        elseif it.ratio and it.ratio >= 0.97 and it.ratio <= 1.03 then
+            line = A.tr(T("Holding steady: %1 lately, %2 over the year"), fmt(it.recent), fmt(it.base))
+        elseif it.group == "keep" then
+            line = A.tr(T("Up: %1 lately, against %2 over the year"), fmt(it.recent), fmt(it.base))
+        else
+            line = A.tr(T("Down: %1 lately, against %2 over the year"), fmt(it.recent), fmt(it.base))
+            hint = it.hint
+        end
+        local tw = w - 2 * pad
+        local probe = A.canvas{ w = w, h = px(10), tone = tone }
+        local t_line_p = probe:textbox(line, px(28), tw, 3, { bold = true })
+        local t_hint_p = hint and probe:textbox(hint, px(24), tw, 2, {}) or nil
+        local text_h = px(24) + t_line_p.h + (t_hint_p and (px(8) + t_hint_p.h) or 0) + px(12)
+        local h = head_h + text_h + chart_h + stats_h + pager_h + act_h + px(16)
+        local c = A.canvas{ w = w, h = h, tone = tone, radius = px(28), border_w = max(2, px(3)) }
+        -- the heading, and the X
+        c:label(it.name, px(34), w / 2, head_h / 2, { bold = true, anchor = "c", valign = "mid", max_w = w - 2 * px(110) })
+        local xr = px(20)
+        local xc, yc = w - pad - xr, head_h / 2
+        local lw = max(2, px(4))
+        c:polyline({ xc - xr, yc - xr, xc + xr, yc + xr }, lw, tone.fg)
+        c:polyline({ xc - xr, yc + xr, xc + xr, yc - xr }, lw, tone.fg)
+        c:region("close", xc - xr * 2.5, 0, xr * 5, head_h)
+        c:rect(pad, head_h - 1, w - 2 * pad, max(1, px(2)), rule)
+        local ty = head_h + px(24)
+        local t_line = c:textbox(line, px(28), tw, 3, { bold = true, color = it.group == "more" and tone.fg or col })
+        c:put(t_line, pad, ty)
+        ty = ty + t_line.h
+        if hint then
+            local t_hint = c:textbox(hint, px(24), tw, 2, { color = muted })
+            c:put(t_hint, pad, ty + px(8))
+        end
+        -- the chart: a bar a week (a month for books); the last 90 days in the
+        -- trend's colour, the rest paler; the two averages as lines
+        local cy0 = head_h + text_h
+        local series, blk = D.trendSeries(it.id)
+        series = series or {}
+        local first = 1
+        while first <= #series and (series[first].len or 0) == 0 do first = first + 1 end
+        local bars = {}
+        for k = first, #series do bars[#bars + 1] = series[k] end
+        local ax_l, ax_r = pad + px(70), w - pad
+        local top_y, base_y = cy0 + px(20), cy0 + chart_h - px(80)
+        local hi = 0
+        for _, b in ipairs(bars) do hi = max(hi, b.v or 0) end
+        hi = max(hi, it.recent or 0, it.base or 0)
+        if hi <= 0 then hi = 1 end
+        hi = hi * 1.12
+        local function yof(v) return base_y - (base_y - top_y) * (v / hi) end
+        c:rect(ax_l, base_y, ax_r - ax_l, max(1, px(2)), muted)
+        c:label(trendValue(it, hi / 1.12), px(20), ax_l - px(10), yof(hi / 1.12), { anchor = "r", valign = "mid", color = muted })
+        c:label("0", px(20), ax_l - px(10), base_y, { anchor = "r", valign = "mid", color = muted })
+        if #bars == 0 then
+            c:label(T("Nothing read yet"), px(26), (ax_l + ax_r) / 2, (top_y + base_y) / 2, { anchor = "c", valign = "mid", color = muted })
+        else
+            local nb = #series
+            local slot = (ax_r - ax_l) / nb
+            local bw = max(2, floor(slot * 0.7))
+            local recent_from = nb - math.ceil((D.TREND_RECENT or 90) / (blk or 7)) + 1
+            local pale = A.mix(col, tone.bg, 0.6)
+            local last_m
+            for k = first, nb do
+                local b = series[k]
+                local x = floor(ax_l + (k - 1) * slot + (slot - bw) / 2)
+                local v = b.v or 0
+                if v > 0 then
+                    local y = floor(yof(v))
+                    c:rect(x, y, bw, max(1, base_y - y), k >= recent_from and col or pale)
+                end
+                -- the months along the bottom, under the first bar of each
+                local m = tonumber(os.date("%m", b.from_t + floor(blk / 2) * 86400))
+                if m ~= last_m and (last_m ~= nil or blk >= 30) then
+                    local mt = os.time{ year = 2001, month = m, day = 15, hour = 12 }
+                    local name = A.date("%b", mt)
+                    -- (a letter where three won't fit between months)
+                    if slot * (30 / blk) < px(64) then name = name:sub(1, 1) end
+                    c:label(name, px(19), x + bw / 2, base_y + px(10), { anchor = "c", color = muted })
+                end
+                last_m = m
+            end
+            -- the year's average across it all, the last 90 days' across theirs
+            if it.base and it.base > 0 then
+                local y = floor(yof(it.base))
+                local dash = px(14)
+                local xx = ax_l
+                while xx < ax_r do
+                    c:rect(floor(xx), y - max(1, px(1)), min(dash, ax_r - xx), max(2, px(3)), tone.fg)
+                    xx = xx + dash * 1.8
+                end
+            end
+            if it.recent and it.recent > 0 then
+                local y = floor(yof(it.recent))
+                local x0 = floor(ax_l + (math.max(first, recent_from) - 1) * slot)
+                c:rect(x0, y - max(1, px(2)), ax_r - x0, max(3, px(5)), col)
+            end
+            -- the key
+            local ky = base_y + px(56)
+            local kx = ax_l
+            c:rect(kx, ky - px(2), px(34), max(3, px(5)), col)
+            local t1 = c:text(T("Last 90 days"), px(20), { color = muted })
+            c:put(t1, kx + px(44), ky, "l", "mid")
+            kx = kx + px(44) + t1.w + px(34)
+            for d = 0, 1 do c:rect(kx + d * px(22), ky - px(1), px(12), max(2, px(3)), tone.fg) end
+            local t2 = c:text(T("Your year"), px(20), { color = muted })
+            c:put(t2, kx + px(44), ky, "l", "mid")
+        end
+        -- the two figures
+        local sy = cy0 + chart_h
+        c:rect(pad, sy, w - 2 * pad, max(1, px(2)), rule)
+        local cells = { { trendValue(it, it.recent), T("Last 90 days") }, { trendValue(it, it.base), T("Last 365 days") } }
+        local cw = (w - 2 * pad) / #cells
+        for k, cell in ipairs(cells) do
+            local ccx = pad + cw * (k - 0.5)
+            local t_v = c:text(cell[1], px(42), { bold = true, color = k == 1 and col or tone.fg, max_w = cw - px(16) })
+            local t_u = c:text(it.unit, px(20), { bold = true, caps = true, color = muted, max_w = cw - px(16) })
+            local t_l = c:text(cell[2], px(24), { color = muted, max_w = cw - px(16) })
+            local vy = sy + (stats_h - t_v.h - t_u.h - px(10) - t_l.h) / 2
+            c:put(t_v, ccx, vy, "c")
+            c:put(t_u, ccx, vy + t_v.h + px(2), "c")
+            c:put(t_l, ccx, vy + t_v.h + t_u.h + px(10), "c")
+            if k > 1 then c:rect(floor(pad + cw * (k - 1)), sy + px(22), max(1, px(2)), stats_h - px(44), rule) end
+        end
+        -- ‹  2 of 6  ›
+        if n > 1 then
+            local py = sy + stats_h
+            c:rect(pad, py, w - 2 * pad, max(1, px(2)), rule)
+            local mid = py + pager_h / 2
+            c:label(A.tr("%1 of %2", self.i, n), px(28), w / 2, mid, { bold = true, anchor = "c", valign = "mid" })
+            local bwd, bh = px(120), px(64)
+            local r = px(16)
+            local alw = max(2, px(5))
+            for _, b in ipairs({ { "prev", pad, -1, self.i > 1 }, { "next", w - pad - bwd, 1, self.i < n } }) do
+                local id, bx, dir, on = b[1], b[2], b[3], b[4]
+                local bcol = on and tone.fg or A.mix(tone.fg, tone.bg, 0.7)
+                c:frame(bx, mid - bh / 2, bwd, bh, bh / 2, max(1, px(2)), bcol, tone.bg)
+                chevron(c, bx + bwd / 2, mid, r, dir, alw, bcol)
+                c:region(id, bx - px(10), py, bwd + px(20), pager_h)
+            end
+        end
+        -- KOReader's reading progress
+        local ay = sy + stats_h + pager_h
+        c:rect(pad, ay, w - 2 * pad, max(1, px(2)), rule)
+        local bh = px(70)
+        local bwd = min(w - 2 * pad, px(420))
+        local bx, by = floor((w - bwd) / 2), ay + floor((act_h - bh) / 2)
+        c:frame(bx, by, bwd, bh, bh / 2, max(2, px(3)), tone.fg, tone.bg)
+        c:label(T("Reading progress"), px(24), w / 2, by + bh / 2, { bold = true, anchor = "c", valign = "mid", max_w = bwd - px(24) })
+        c:region("progress", bx, by, bwd, bh)
+        return c
+    end
+    local function turn(self, step)
+        local to = self.i + step
+        if to < 1 or to > #list then return end
+        self.i = to
+        self:refresh()
+    end
+    return sheet{
+        i = i or 1, draw = draw,
+        on_tap = function(self, region)
+            if region == "prev" then return turn(self, -1) end
+            if region == "next" then return turn(self, 1) end
+            if region == "progress" then
+                self:close()
+                require("ui/uimanager"):nextTick(function() D.dispatch(env.cfg("tap", "reading_progress")) end)
+            end
+        end,
+        on_swipe = function(self, dir)
+            if dir == "west" then turn(self, 1) elseif dir == "east" then turn(self, -1) end
+        end,
+    }
 end
 
 -- ════════════════════════════════════════════════════════════════════════════
@@ -8401,11 +8709,141 @@ local function calendarStats(c, days, x, y, W, px, fpx, tone)
     return h_line
 end
 
+-- Month or year, this card: Year/Month tapped, else its setting.
+function P.calendar.view(env)
+    local v = A.state["cal_view_" .. tostring(env.name or "calendar")]
+    return v or env.cfg("show", "month")
+end
+-- The year it shows: stepped with its arrows, else the month's year.
+function P.calendar.yearShown(env)
+    local y = tonumber(A.state["cal_year_" .. tostring(env.name or "calendar")])
+    if y then return y end
+    local y_v = A.viewMonth()
+    return y_v
+end
+
+-- The whole year in the card: a row a month with the covers of the books
+-- finished in it (a busy month fans them out), rows close together so the
+-- covers are as big as the card allows; ‹ › through the years, Month back.
+function P.calendar.buildYear(env, c, s, px, fpx)
+    local w, h, tone = env.w, env.h, env.tone
+    local now_y = tonumber(os.date("%Y"))
+    local y = P.calendar.yearShown(env)
+    local yr
+    if env.sample then
+        yr = { months = {} }
+        local titles = { "Carrie", "The Haunting of Hill House", "Piranesi", "Rebecca", "Circe" }
+        for m = 1, 12 do
+            yr.months[m] = {}
+            for k = 1, (m * 7) % 4 + 1 do yr.months[m][k] = { title = titles[(m + k) % #titles + 1] } end
+        end
+    else
+        yr = D.yearOf(env.refresh, y)
+    end
+    local pad = px(20)
+    local pill = fpx(56)
+    local bw_ = max(2, px(3))
+    local function button(label_t, x_right, width, id, on)
+        local col = on == false and A.mix(tone.fg, tone.bg, 0.7) or (tone.border or tone.fg)
+        c:frame(x_right - width, pad, width, pill, pill / 2, bw_, col, tone.bg)
+        c:put(label_t, x_right - width / 2, pad + pill / 2, "c", "mid")
+        if on ~= false then c:region(id, x_right - width, pad, width, pill, px(8)) end
+        return x_right - width - px(12)
+    end
+    local aw = floor(pill * 1.6)
+    local ax = w - pad
+    local dim = A.mix(tone.fg, tone.bg, 0.7)
+    ax = button(c:text("\xE2\x80\xBA", fpx(44), { bold = true, color = y < now_y and tone.fg or dim }), ax, aw, "ynext", y < now_y)
+    ax = button(c:text("\xE2\x80\xB9", fpx(44), { bold = true, color = y > now_y - 10 and tone.fg or dim }), ax, aw, "yprev", y > now_y - 10)
+    local t_month = c:text(T("Month"), fpx(24), { bold = true, color = tone.fg })
+    ax = button(t_month, ax, max(aw, t_month.w + fpx(40)), "monthview")
+    local total = 0
+    for m = 1, 12 do total = total + #(yr and yr.months and yr.months[m] or {}) end
+    c:label(tostring(y), fpx(26), pad, pad + pill / 2, { bold = true, caps = true, color = tone.accent, valign = "mid", max_w = max(px(60), ax - pad) })
+    local top = pad + pill + px(10)
+    if not yr then
+        c:label("\xE2\x80\xA6", fpx(30), w / 2, (top + h) / 2, { anchor = "c", valign = "mid", color = tone.muted })
+        return c
+    end
+    -- the year in figures, as the month's: pages, books, time
+    local pages, secs = 0, 0
+    if env.sample then
+        pages, secs = 18420, 640 * 3600
+    else
+        local st = D.stats(env.refresh)
+        local mp, ms = D.yearMonths(st, y)
+        for m = 1, 12 do pages, secs = pages + (mp[m] or 0), secs + (ms[m] or 0) end
+    end
+    local figs = {
+        { A.thousands(pages), T("Pages read"), tone.series[1] },
+        { tostring(total), T("Books read"), tone.series[2] },
+        { hoursText(secs), T("Time read"), tone.fg },
+    }
+    local W = w - 2 * pad
+    local f_big, f_small = fpx(32), fpx(19)
+    local items, tw = {}, 0
+    for i, f in ipairs(figs) do
+        local t_v = c:text(f[1], f_big, { bold = true, color = f[3] })
+        local t_l = c:text(f[2], f_small, { bold = true, color = tone.label })
+        items[i] = { t_v, t_l }
+        tw = tw + t_v.w + px(10) + t_l.w
+    end
+    if tw > W * 0.94 then for _, it in ipairs(items) do it[2] = nil end end
+    local cw3 = W / 3
+    for i, it in ipairs(items) do
+        local t_v, t_l = it[1], it[2]
+        local wi = t_v.w + (t_l and (px(10) + t_l.w) or 0)
+        local ix = (i == 1 and pad) or (i == 3 and (pad + W - wi)) or (pad + cw3 + (cw3 - wi) / 2)
+        c:put(t_v, ix, top)
+        if t_l then c:put(t_l, ix + t_v.w + px(10), top + t_v.base, "l", "base") end
+    end
+    top = top + items[1][1].h + px(10)
+    c:rect(pad, top, W, max(1, px(2)), tone.track)
+    top = top + px(8)
+    -- the rows, a hair apart
+    local gap = max(1, px(2))
+    local rh = floor((h - top - pad - 11 * gap) / 12)
+    local fill = A.mix(tone.bg, tone.fg, tone.dark and 0.12 or 0.06)
+    local ch = max(4, rh - max(2, px(2)))
+    local cw = floor(ch * 2 / 3)
+    local this_m = (y == now_y) and tonumber(os.date("%m")) or 13
+    local f_m = max(minFont(), min(fpx(21), floor(rh * 0.3)))
+    -- the month column as wide as the widest name
+    local lab_w = 0
+    for m = 1, 12 do
+        local t = c:text(A.date("%b", os.time{ year = 2001, month = m, day = 15, hour = 12 }), f_m, { bold = true, caps = true })
+        lab_w = max(lab_w, t.w)
+    end
+    lab_w = lab_w + px(24)
+    for m = 1, 12 do
+        local y0 = top + (m - 1) * (rh + gap)
+        local list = yr.months and yr.months[m] or {}
+        c:rrect(pad, y0, w - 2 * pad, rh, min(px(12), floor(rh / 4)), fill)
+        local mt = os.time{ year = y, month = m, day = 15, hour = 12 }
+        c:label(A.date("%b", mt), f_m, pad + lab_w / 2, y0 + rh / 2, { bold = true, caps = true, anchor = "c", valign = "mid",
+            color = m > this_m and A.mix(tone.muted or tone.fg, tone.bg, 0.4) or (m == this_m and tone.accent or tone.fg) })
+        local x0 = pad + lab_w
+        local room = w - pad - max(2, px(4)) - x0
+        local n = #list
+        if n > 0 then
+            local step = cw + max(1, px(3))
+            if n * step > room then step = max(floor(cw * 0.2), floor((room - cw) / max(1, n - 1))) end
+            local cy = y0 + floor((rh - ch) / 2)
+            for k, it in ipairs(list) do
+                c:cover(it.fp, x0 + (k - 1) * step, cy, cw, ch, { title = it.title, edge = tone.border or tone.bg })
+            end
+            if not env.sample then c:region("ymonth:" .. m, pad, y0, w - 2 * pad, rh) end
+        end
+    end
+    return c
+end
+
 function P.calendar.build(env)
     local w, h, tone = env.w, env.h, env.tone
     local s = min(w / 1100, h / 1150)
     local px, fpx = scaler(s, env.ts)
     local c = card(env, s)
+    if P.calendar.view(env) == "year" then return P.calendar.buildYear(env, c, s, px, fpx) end
     local days = calendarDays(env, "month")
     if days == false then
         return emptyState(env, c, s, T("Cover calendar"), T("No reading statistics"), T("Turn on KOReader's Reading statistics plugin."))
@@ -8438,14 +8876,30 @@ function P.calendar.build(env)
             local t_today = c:text(T("Today"), fpx(24), { bold = true, color = tone.fg })
             ax = button(t_today, ax, max(aw, t_today.w + fpx(44)), "now")
         end
+        -- the whole year, in the card (calendarYear)
+        local t_year = c:text(T("Year"), fpx(24), { bold = true, color = tone.fg })
+        if ax - max(aw, t_year.w + fpx(44)) > pad + px(160) then
+            ax = button(t_year, ax, max(aw, t_year.w + fpx(44)), "year")
+        end
         local t_head = c:label(A.monthTitle(y_v, m_v), fpx(26), pad, top + pill / 2,
             { bold = true, caps = true, color = tone.accent, valign = "mid", max_w = max(px(60), ax - pad) })
         if not current then c:region("now", pad, top, t_head.w, pill, px(8)) end
         top = top + pill + px(10)
     end
-    -- the month in figures
+    -- the month in figures (on a page with its own heading, the Year button
+    -- beside them)
     if days and h >= px(700) then
-        top = top + calendarStats(c, days, pad, top, W, px, fpx, tone) + px(12)
+        local SW = W
+        if env.nested and env.page_heading then
+            local pill = fpx(56)
+            local t_year = c:text(T("Year"), fpx(24), { bold = true, color = tone.fg })
+            local yw = max(floor(pill * 1.9), t_year.w + fpx(44))
+            c:frame(w - pad - yw, top, yw, pill, pill / 2, max(2, px(3)), tone.border or tone.fg, tone.bg)
+            c:put(t_year, w - pad - yw / 2, top + pill / 2, "c", "mid")
+            c:region("year", w - pad - yw, top, yw, pill, px(8))
+            SW = W - yw - px(16)
+        end
+        top = top + calendarStats(c, days, pad, top, SW, px, fpx, tone) + px(12)
         c:rect(pad, top - px(5), W, max(1, px(2)), tone.track)
         top = top + px(6)
     end
@@ -8494,7 +8948,8 @@ function P.calendar.build(env)
         if list and time and box and not box.captioned then
             timeTag(c, CYb, secs, f_time, x + cw / 2, box.y + box.h + px((CYb or ACb) and 3 or 1), tone, cw, ACb)
         end
-        if list then c:region("day:" .. key, x, yy, cw, ch) end
+        -- (any day: its card, to log a session on it too; not one still to come)
+        if not future and key <= os.date("%Y-%m-%d") then c:region("day:" .. key, x, yy, cw, ch) end
     end
     return c
 end
@@ -8555,8 +9010,9 @@ local function weekStrip(c, env, days, x0, y0, W, H, px, fpx, tone, o)
             if o.time and box and not box.captioned then
                 timeTag(c, CYb, secs, f_l, cx, box.y + box.h + px((CYb or ACb) and 4 or 2), tone, cw + g, ACb)
             end
-            c:region(o.prefix .. "day:" .. key, cx - cw / 2, y0, cw, H)
         end
+        -- (any day: its card, to log a session on it too; not one still to come)
+        if key <= os.date("%Y-%m-%d") then c:region(o.prefix .. "day:" .. key, cx - cw / 2, y0, cw, H) end
     end
 end
 
@@ -8597,9 +9053,17 @@ local function showDay(env, key)
             list = ok and type(one) == "table" and one[key] or nil
         end
     end
-    -- the day's card (dayview.lua); the plain list if it can't be shown
+    -- the day's card (dayview.lua), with + Log a session for that day (not
+    -- one still to come); after it, the day again. The plain list if it can't
+    -- be shown.
     local view = A.dayView and A.dayView()
-    if view and pcall(view, env.ctx, key, list) then return end
+    local on_log
+    if key <= os.date("%Y-%m-%d") and A.S and A.S.logSession then
+        on_log = function()
+            A.S.logSession(env.ctx, function() A.showCoverDay(env, key) end, { day = key })
+        end
+    end
+    if view and pcall(view, env.ctx, key, list, { on_log = on_log }) then return end
     local y, m, d = key:match("^(%d+)-(%d+)-(%d+)$")
     local when = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }
     A.S.open(env.ctx, A.date("%A %d %B", when), function(api)
@@ -8628,11 +9092,105 @@ function P.calendar.tap(env, region)
     if type(region) ~= "string" then return end
     local key = region:match("^day:(.+)$")
     if key then return showDay(env, key) end
+    local name = tostring(env.name or "calendar")
+    if region == "year" then
+        A.state["cal_view_" .. name] = "year"
+        A.state["cal_year_" .. name] = (A.viewMonth())
+        return
+    end
+    if region == "monthview" then A.state["cal_view_" .. name] = "month" return end
+    local now_y = tonumber(os.date("%Y"))
+    if region == "yprev" or region == "ynext" then
+        local y = P.calendar.yearShown(env) + (region == "yprev" and -1 or 1)
+        A.state["cal_year_" .. name] = math.max(now_y - 10, math.min(now_y, y))
+        return
+    end
+    local m = tonumber(region:match("^ymonth:(%d+)$") or "")
+    if m then return A.calendarYearMonth(env, P.calendar.yearShown(env), m) end
     stepCalendar(region)
 end
-function P.calendar.keep(region) return region == "prev" or region == "next" or region == "now" end
+
+-- A month of the year view tapped: its books as cards, like a day.
+function A.calendarYearMonth(env, y, m)
+    local yr = D.yearOf(false, y, true)
+    local list = yr and yr.months and yr.months[m] or {}
+    local view = A.dayView and A.dayView()
+    if not view or #list == 0 then return end
+    local entries = {}
+    for k, it in ipairs(list) do
+        entries[k] = { fp = it.fp, title = it.title, author = it.author, pct = 1, day = it.day, month = it.month, year = it.year or y }
+    end
+    local mt = os.time{ year = y, month = m, day = 15, hour = 12 }
+    view(env.ctx, string.format("%04d-%02d-01", y, m), entries, {
+        header = A.date("%B", mt) .. " " .. y,
+        cells = function(e)
+            local cells = {}
+            if e.day then
+                local ft = os.time{ year = e.year or y, month = e.month or m, day = e.day, hour = 12 }
+                cells[#cells + 1] = { A.date("%b", ft) .. " " .. e.day, T("Finished") }
+            end
+            local _, _, pages = D.progress(e.fp)
+            if tonumber(pages) and tonumber(pages) > 0 then cells[#cells + 1] = { A.thousands(pages), T("Pages") } end
+            if #cells == 0 then cells[1] = { "\xE2\x9C\x93", T("Finished") } end
+            return cells
+        end,
+    })
+end
+--- A year's finished books as cards (the Year goal card's tap): newest
+--- first, each with the day it was finished. coll_set: only a collection's.
+function A.yearBooks(env, y, coll_set)
+    local yr = D.yearOf(false, y, true)
+    if yr and coll_set then yr = A.yearIn(yr, coll_set) end
+    local view = A.dayView and A.dayView()
+    local list = yr and yr.list or {}
+    local entries = {}
+    for _, it in ipairs(list) do
+        if not it.excluded then
+            entries[#entries + 1] = { fp = it.fp, title = it.title, author = it.author, pct = 1, day = it.day,
+                month = it.month, year = it.year or y }
+        end
+    end
+    if not view or #entries == 0 then
+        local InfoMessage = require("ui/widget/infomessage")
+        require("ui/uimanager"):show(InfoMessage:new{ text = A.tr(T("Nothing finished in %1"), y), timeout = 2 })
+        return
+    end
+    -- newest first
+    table.sort(entries, function(a, b)
+        local ka = (a.month or 0) * 100 + (a.day or 0)
+        local kb = (b.month or 0) * 100 + (b.day or 0)
+        if ka ~= kb then return ka > kb end
+        return (a.title or "") < (b.title or "")
+    end)
+    view(env.ctx, string.format("%04d-12-31", y), entries, {
+        header = A.tr(T("%1 \xC2\xB7 %2"), y, A.plural(#entries, "book", "books")),
+        cells = function(e)
+            local cells = {}
+            if e.day and e.month then
+                local ft = os.time{ year = e.year or y, month = e.month, day = e.day, hour = 12 }
+                cells[#cells + 1] = { A.date("%b", ft) .. " " .. e.day, T("Finished") }
+            end
+            local _, _, pages = D.progress(e.fp)
+            if tonumber(pages) and tonumber(pages) > 0 then cells[#cells + 1] = { A.thousands(pages), T("Pages") } end
+            if #cells == 0 then cells[1] = { "\xE2\x9C\x93", T("Finished") } end
+            return cells
+        end,
+    })
+end
+
+function P.goal.tap(env, region)
+    if region ~= "books" then return end
+    local vy = A.viewYear()
+    local coll_set = D.collectionSet(env.cfg("coll", nil))
+    return A.yearBooks(env, vy, coll_set)
+end
+
+function P.calendar.keep(region)
+    return region == "prev" or region == "next" or region == "now" or region == "year"
+        or region == "monthview" or region == "yprev" or region == "ynext"
+end
 function P.calendar.controls(region)
-    return type(region) == "string" and (region:match("^day:") ~= nil or P.calendar.keep(region))
+    return type(region) == "string" and (region:match("^day:") ~= nil or region:match("^ymonth:") ~= nil or P.calendar.keep(region))
 end
 
 function P.cover_week.tap(env, region)
@@ -9202,9 +9760,21 @@ end
 
 function MINI.goal(c, env, x, y, w, h, px, fpx, tone)
     local yr = yearFor(env)
-    local target, other = D.yearGoal()
+    local vy = env.sample and tonumber(os.date("%Y")) or A.viewYear()
+    local target, other = D.yearGoalFor(vy)
     if env.sample then target, other = 36, 0 end
-    local done = (yr and yr.total or 0) + other
+    local done = (yr and yr.total or 0) + (other or 0)
+    -- a year gone by with no goal kept for it: its books only
+    if not target then
+        local top = miniHead(c, tostring(vy) .. T(" goal"), x, y, w, fpx, tone) + px(6)
+        local t_n = c:text(tostring(done), fpx(64), { bold = true, color = tone.fg })
+        local t_of = c:text(T("No goal set for that year"), fpx(19), { bold = true, color = tone.muted, max_w = w })
+        local yy = top + max(0, floor((y + h - top - t_n.h - t_of.h) / 2))
+        c:put(t_n, x, yy)
+        c:put(t_of, x, yy + t_n.h - round(t_n.h * 0.1))
+        c:region("goal:", x, y, w, h)
+        return
+    end
     -- the jar, or a downloaded style's own picture in its place
     local PG = not jarOn() and not (cyLook("goal_look", "terminal") or cyLook("goal_look", "shards")
         or acLook("goal_look", "globe")) and A.packHas and A.packHas("goal")
@@ -9227,7 +9797,7 @@ function MINI.goal(c, env, x, y, w, h, px, fpx, tone)
         c:region("goal:", x, y, w, h)
         return
     end
-    local top = miniHead(c, os.date("%Y") .. T(" goal"), x, y, w, fpx, tone) + px(6)
+    local top = miniHead(c, tostring(vy) .. T(" goal"), x, y, w, fpx, tone) + px(6)
     local t_n = c:text(tostring(done), fpx(64), { bold = true, color = tone.fg })
     local t_of = c:text(T("of ") .. target .. T(" books"), fpx(21), { bold = true, color = tone.accent, max_w = w })
     local bar_h = max(5, px(12))
@@ -9468,6 +10038,7 @@ function P.mini.tap(env, region)
         return
     end
     if kind == "timeline" then return D.dispatch("stats_calendar_view") end
+    if kind == "goal" then return A.yearBooks(env, (A.viewYear())) end
     if kind == "rings" then return D.dispatch("reading_progress") end
     if kind == "week" or kind == "challenge" or kind == "compare" then return D.dispatch("stats_calendar_view") end
 end
@@ -9606,8 +10177,10 @@ end
 local function dayText(ymd)
     local y, m, d = tostring(ymd or ""):match("^(%d+)-(%d+)-(%d+)$")
     if not y then return "" end
-    return A.date("%a %b %d", os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
-        :gsub(" 0(%d)$", " %1")
+    -- (in brackets: gsub's count isn't handed on, where it would become a
+    -- tile's tap region)
+    return (A.date("%a %b %d", os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+        :gsub(" 0(%d)$", " %1"))
 end
 
 local function spanText(days)
@@ -11154,7 +11727,7 @@ RECAP_DRAW.milestones = function(c, L, r)
         if fin[n] then add(fin[n].month, fin[n].day or 1, n >= 25 and 1 or 2, A.tr(T("Book number %1"), n), fin[n].title, "\xEF\x80\xAD") end
     end
     -- the goal
-    local goal = (r.year == tonumber(os.date("%Y"))) and tonumber((D.yearGoal())) or nil
+    local goal = tonumber((D.yearGoalFor(r.year)))
     if goal and goal > 0 and fin[goal] then
         add(fin[goal].month, fin[goal].day or 1, 0, T("Goal reached"), A.plural(goal, "book", "books"), "\xEF\x82\x91")
     end
@@ -11944,6 +12517,106 @@ function P.recap.keep(region)
         or (type(region) == "string" and region:match("^pg:") ~= nil)
 end
 end)()
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- Log reading: reading done away from KOReader (a paper book, another app),
+-- logged as a session or a book; it then counts on every card
+-- ════════════════════════════════════════════════════════════════════════════
+P.logreading = {
+    does = T("logs a session or adds a book"),
+    title = T("Log reading"), tone = "paper", ratio = 0.5, ratio_narrow = 0.7,
+    summary = T("Log reading done on paper or in another app, as a session or a book; it counts on every card. Works offline."),
+}
+P.logreading.weight = function() return 0.3 end
+
+function P.logreading.state()
+    local today = os.date("%Y-%m-%d")
+    local secs, pages, last = 0, 0, nil
+    for _, x in ipairs(D.sessions()) do
+        if x.day == today then
+            secs = secs + (tonumber(x.secs) or 0)
+            pages = pages + (tonumber(x.pages) or 0)
+        end
+        -- (the same day and minute: the one logged after)
+        if not last or ((x.day or "") .. (x.at or "")) >= ((last.day or "") .. (last.at or "")) then last = x end
+    end
+    return { secs = secs, pages = pages, last = last }
+end
+
+function P.logreading.build(env)
+    local w, h, tone = env.w, env.h, env.tone
+    local s = min(w / 546, h / 273)
+    local px, fpx = scaler(s, env.ts)
+    local c = card(env, s)
+    local st
+    if env.sample then
+        st = { secs = 45 * 60, pages = 32, last = { book = { title = "Piranesi" }, secs = 45 * 60, pages = 32, day = os.date("%Y-%m-%d") } }
+    else
+        st = P.logreading.state()
+    end
+    local pad = px(28)
+    local t_head = c:label(T("Log reading"), fpx(22), pad, px(22), { bold = true, caps = true, color = tone.accent, max_w = w - 2 * pad })
+    -- what's logged: today's, or the last session
+    local line, sub
+    if st.secs > 0 or st.pages > 0 then
+        line = A.tr(T("Today: %1"), table.concat((function()
+            local b = {}
+            if st.secs > 0 then b[#b + 1] = hoursText(st.secs) end
+            if st.pages > 0 then b[#b + 1] = (st.pages == 1 and A.plural(1, "page", "pages") or A.tr(T("%1 pages"), A.thousands(st.pages))) end
+            return b
+        end)(), "  \xC2\xB7  "))
+        sub = st.last and st.last.book and st.last.book.title or nil
+    elseif st.last then
+        local y, m, d = tostring(st.last.day or ""):match("^(%d+)-(%d+)-(%d+)$")
+        line = (st.last.book and st.last.book.title) or "?"
+        local b = {}
+        if y then
+            local lt = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }
+            local yest = os.date("%Y-%m-%d", os.time() - 86400)
+            b[#b + 1] = (st.last.day == yest) and T("Yesterday") or (A.date("%b", lt) .. " " .. tonumber(d))
+        end
+        if (tonumber(st.last.secs) or 0) > 0 then b[#b + 1] = hoursText(st.last.secs) end
+        if (tonumber(st.last.pages) or 0) > 0 then b[#b + 1] = A.plural(tonumber(st.last.pages) or 0, "page", "pages") end
+        sub = T("Logged") .. "  \xC2\xB7  " .. table.concat(b, "  \xC2\xB7  ")
+    else
+        line = T("Read away from KOReader?")
+        sub = T("Log it here: it counts on every card.")
+    end
+    local pill_h = fpx(50)
+    local pill_y = h - px(24) - pill_h
+    local top = px(22) + t_head.h + px(6)
+    local room = pill_y - px(12) - top
+    local t_line = c:text(line, fpx(27), { bold = true, color = tone.fg, max_w = w - 2 * pad })
+    local t_sub = sub and c:text(sub, fpx(20), { color = tone.muted, max_w = w - 2 * pad }) or nil
+    -- (a short card: the line alone)
+    if t_sub and t_line.h + px(4) + t_sub.h > room then t_sub = nil end
+    local block = t_line.h + (t_sub and (t_sub.h + px(4)) or 0)
+    local ty = top + max(0, floor((room - block) / 2))
+    c:put(t_line, pad, ty)
+    if t_sub then c:put(t_sub, pad, ty + t_line.h + px(4)) end
+    if st.last and not env.sample then c:region("last", pad, ty, w - 2 * pad, block, px(6)) end
+    -- the two buttons
+    local gap = px(16)
+    local bw = floor((w - 2 * pad - gap) / 2)
+    for i, it in ipairs({ { "session", "+ " .. T("Session") }, { "book", "+ " .. T("Book") } }) do
+        local x = pad + (i - 1) * (bw + gap)
+        c:rrect(x, pill_y, bw, pill_h, pill_h / 2, tone.btn)
+        c:label(it[2], fpx(24), x + bw / 2, pill_y + pill_h / 2,
+            { bold = true, color = tone.btn_fg, anchor = "c", valign = "mid", max_w = bw - px(20) })
+        c:region(it[1], x, pill_y, bw, pill_h, px(8))
+    end
+    return c
+end
+
+function P.logreading.tap(env, region)
+    local S = A.S
+    if region == "book" then return S.addBook(env.ctx) end
+    if region == "last" then
+        local st = P.logreading.state()
+        if st.last then return S.sessionForm(env.ctx, st.last.book or {}, st.last) end
+    end
+    return S.logSession(env.ctx)
+end
 
 -- for ornaments.lua
 A.panelEmpty = emptyState

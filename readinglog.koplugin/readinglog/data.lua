@@ -380,6 +380,35 @@ function D.bookDates(fp)
     return { start = type(e.start) == "string" and e.start or nil, finish = type(e.finish) == "string" and e.finish or nil }
 end
 
+--- The dates a book read on the device has without any set by hand: the
+--- day it was first read (its statistics) and the day it counted as
+--- finished (as the cards count it). b: a book from D.yourBooks.
+function D.autoDates(b)
+    local out = {}
+    if tonumber(b.first) then out.start = os.date("%Y-%m-%d", b.first) end
+    local log = A.get("finished_log", nil)
+    if type(log) == "table" then
+        local key = b.md5 or D.bookKey(b.title, b.author)
+        local e = key and log[key]
+        if type(e) ~= "table" and type(b.title) == "string" then
+            local want = b.title:lower()
+            for _, x in pairs(log) do
+                if type(x) == "table" and type(x.t) == "string" and x.t:lower() == want then e = x; break end
+            end
+        end
+        if type(e) == "table" and tonumber(e.y) and tonumber(e.m) then
+            out.finish = string.format("%04d-%02d-%02d", e.y, e.m, tonumber(e.d) or 1)
+        end
+    end
+    if not out.finish and b.fp and D.fileExists(b.fp) then
+        local y, m, d = ymOf(D.finishedOn(b.fp))
+        if y and m then out.finish = string.format("%04d-%02d-%02d", y, m, d or 1) end
+    end
+    -- (never finished before it was started)
+    if out.start and out.finish and out.finish < out.start then out.start = out.finish end
+    return out
+end
+
 --- Set (or clear, with nil) a book's start and finish dates. book: for a
 --- book whose file is gone (fp "gone:..."), its title, author and checksum,
 --- so a finish date set for it counts it even if nothing else did.
@@ -465,6 +494,468 @@ function D.removeAddedBook(id)
     A.set("added_books", #list > 0 and list or nil)
 end
 
+-- ─── On the shelves: a small EPUB for a book added by hand ───────────────
+-- Bookshelf (and KOReader's file browser) only list files, so a book added
+-- by hand can have one: a real, small EPUB in a "Reading Log books" folder
+-- of the library, with its title, author, description, genres and cover.
+-- Its progress and status go in its KOReader settings (its .sdr), as for any
+-- book, so the shelves show them. book.shelf = its path.
+
+local SHELF_FOLDER = "Reading Log books"
+
+local function xmlEsc(s)
+    return (tostring(s or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+
+--- The folder the shelf copies go in (made if need be), or nil.
+function D.shelfDir()
+    local ok_d, Device = pcall(require, "device")
+    local home = (G_reader_settings and G_reader_settings:readSetting("home_dir")) or (ok_d and Device and Device.home_dir)
+    if type(home) ~= "string" or home == "" then return nil end
+    local dir = home:gsub("/+$", "") .. "/" .. SHELF_FOLDER
+    local lfs = require("libs/libkoreader-lfs")
+    if lfs.attributes(dir, "mode") ~= "directory" then lfs.mkdir(dir) end
+    return lfs.attributes(dir, "mode") == "directory" and dir or nil
+end
+
+--- How far a book added by hand is (0..1): its pages read, or the page it
+--- reached, over its pages; finished: all of it.
+function D.addedProgress(book)
+    if book.finish then return 1 end
+    local pages = tonumber(book.pages)
+    if not pages or pages <= 0 then return 0 end
+    local read, upto = 0, 0
+    for _, s in ipairs(D.sessionsOf({ added = book.id, title = book.title })) do
+        if not s.auto then
+            read = read + (tonumber(s.pages) or 0)
+            upto = math.max(upto, tonumber(s.upto) or 0)
+        end
+    end
+    return math.min(1, math.max(read, upto) / pages)
+end
+
+-- (Bookshelf and the file browser keep what they read of a file: forget it)
+local function forgetBookInfo(fp)
+    pcall(function()
+        local BIM = package.loaded["bookinfomanager"] or require("bookinfomanager")
+        if BIM and BIM.deleteBookInfo then BIM:deleteBookInfo(fp) end
+    end)
+    pcall(function()
+        local BookList = require("ui/widget/booklist")
+        if BookList.resetBookInfoCache then BookList.resetBookInfoCache(fp) end
+    end)
+end
+
+--- Its progress and status, in its KOReader settings, as the shelves read
+--- them (only when they've changed).
+function D.shelfSync(book)
+    local fp = book.shelf
+    if not (fp and D.fileExists(fp)) then return false end
+    local pct = D.addedProgress(book)
+    local status = book.finish and "complete" or "reading"
+    local ok = pcall(function()
+        local DocSettings = require("docsettings")
+        local ds = DocSettings:open(fp)
+        local summary = ds:readSetting("summary") or {}
+        if summary.status == status and math.abs((tonumber(ds:readSetting("percent_finished")) or -1) - pct) < 0.0005 then return end
+        summary.status = status
+        summary.modified = os.date("%Y-%m-%d")
+        ds:saveSetting("summary", summary)
+        ds:saveSetting("percent_finished", pct)
+        ds:flush()
+        pcall(function()
+            local BookList = require("ui/widget/booklist")
+            if BookList.setBookInfoCacheProperty then
+                BookList.setBookInfoCacheProperty(fp, "status", status)
+                BookList.setBookInfoCacheProperty(fp, "percent_finished", pct)
+            end
+        end)
+    end)
+    return ok
+end
+--- Every book on the shelves, brought up to date (after any change).
+function D.shelfSyncAll()
+    for _, b in ipairs(D.addedBooks()) do
+        if b.shelf then pcall(D.shelfSync, b) end
+    end
+end
+
+--- Take its shelf copy away: the EPUB and its KOReader settings.
+function D.shelfRemove(book)
+    local fp = book and book.shelf
+    if not fp then return end
+    pcall(function()
+        local DocSettings = require("docsettings")
+        local ds = DocSettings:open(fp)
+        if ds.purge then ds:purge() end
+    end)
+    os.remove(fp)
+    forgetBookInfo(fp)
+    book.shelf = nil
+end
+
+--- Write (or write again) its EPUB: its path, or nil and why. A new title
+--- gives it a new name (the old one goes).
+function D.shelfWrite(book)
+    local dir = D.shelfDir()
+    if not dir then return nil, "no library folder" end
+    local name = tostring(book.title or "Book")
+    if book.author then name = name .. " - " .. tostring(book.author) end
+    name = name:gsub('[/\\:%*%?"<>|%c]', ""):gsub("^%.+", ""):gsub("%s+", " "):sub(1, 120)
+    if name == "" then name = "Book" end
+    local fp = dir .. "/" .. name .. ".epub"
+    -- (another book has that name already: add its id)
+    local taken = false
+    for _, b in ipairs(D.addedBooks()) do
+        if b.shelf == fp and tostring(b.id) ~= tostring(book.id) then taken = true end
+    end
+    if taken or (fp ~= book.shelf and D.fileExists(fp)) then fp = dir .. "/" .. name .. " (" .. tostring(book.id) .. ").epub" end
+    local Archiver = require("ffi/archiver")
+    local epub = Archiver.Writer:new{}
+    local tmp = fp .. ".tmp"
+    if not epub:open(tmp, "epub") then return nil, "can't write in " .. dir end
+    local mtime = os.time()
+    epub:setZipCompression("store")
+    epub:addFileFromMemory("mimetype", "application/epub+zip", mtime)
+    epub:setZipCompression("deflate")
+    epub:addFileFromMemory("META-INF/container.xml", [[
+<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>]], mtime)
+    -- its cover, if it has one
+    local cover_item, cover_meta = "", ""
+    local cover = D.addedCover(book.id)
+    if cover then
+        local f = io.open(cover, "rb")
+        local data = f and f:read("*a")
+        if f then f:close() end
+        local ext = (cover:match("%.(%w+)$") or "jpg"):lower()
+        local mime = ({ jpg = "image/jpeg", jpeg = "image/jpeg", png = "image/png", gif = "image/gif", webp = "image/webp", svg = "image/svg+xml" })[ext]
+        if data and mime then
+            epub:addFileFromMemory("OEBPS/cover." .. ext, data, mtime)
+            cover_item = string.format('    <item id="cover-image" href="cover.%s" media-type="%s"/>\n', ext, mime)
+            cover_meta = '<meta name="cover" content="cover-image"/>'
+        end
+    end
+    local subjects = {}
+    for g in tostring(book.genre or ""):gmatch("[^,;]+") do
+        g = g:match("^%s*(.-)%s*$")
+        if g ~= "" then subjects[#subjects + 1] = "    <dc:subject>" .. xmlEsc(g) .. "</dc:subject>" end
+    end
+    epub:addFileFromMemory("OEBPS/content.opf", string.format([[
+<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" unique-identifier="bookid" version="2.0">
+  <metadata>
+    <dc:title>%s</dc:title>
+    %s
+    <dc:identifier id="bookid">readinglog-added-%s</dc:identifier>
+    <dc:language>en</dc:language>
+    <dc:publisher>Reading Log</dc:publisher>
+    %s
+%s
+    %s
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="content" href="content.html" media-type="application/xhtml+xml"/>
+%s  </manifest>
+  <spine toc="ncx">
+    <itemref idref="content"/>
+  </spine>
+</package>
+]], xmlEsc(book.title or "Book"),
+        book.author and ("<dc:creator>" .. xmlEsc(book.author) .. "</dc:creator>") or "",
+        xmlEsc(book.id),
+        book.description and ("<dc:description>" .. xmlEsc(book.description) .. "</dc:description>") or "",
+        table.concat(subjects, "\n"), cover_meta, cover_item), mtime)
+    epub:addFileFromMemory("OEBPS/toc.ncx", string.format([[
+<?xml version='1.0' encoding='utf-8'?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="readinglog-added-%s"/></head>
+  <docTitle><text>%s</text></docTitle>
+  <navMap><navPoint id="p1" playOrder="1"><navLabel><text>%s</text></navLabel><content src="content.html"/></navPoint></navMap>
+</ncx>
+]], xmlEsc(book.id), xmlEsc(book.title or "Book"), xmlEsc(book.title or "Book")), mtime)
+    epub:addFileFromMemory("OEBPS/content.html", string.format([[
+<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>%s</title></head>
+<body>
+<h1>%s</h1>
+%s
+<p><i>%s</i></p>
+%s
+</body>
+</html>
+]], xmlEsc(book.title or "Book"), xmlEsc(book.title or "Book"),
+        book.author and ("<p>" .. xmlEsc(book.author) .. "</p>") or "",
+        xmlEsc(T("A book you read away from this device, added in Reading Log. Its reading is logged there: Tools > Reading Log > Your reading.")),
+        book.description and ("<p>" .. xmlEsc(book.description) .. "</p>") or ""), mtime)
+    epub:close()
+    -- (the new one in place, then the old name away)
+    local old = book.shelf
+    if old and old ~= fp then D.shelfRemove({ shelf = old }) end
+    os.remove(fp)
+    if not os.rename(tmp, fp) then os.remove(tmp); return nil, "can't save it" end
+    forgetBookInfo(fp)
+    book.shelf = fp
+    D.shelfSync(book)
+    return fp
+end
+
+-- ─── Reading sessions logged by hand ─────────────────────────────────────
+-- Reading done away from KOReader (a paper book, another app): { id, book =
+-- { fp | added, title, author, pages }, day = "YYYY-MM-DD", at = "HH:MM",
+-- secs, pages, upto (the page reached, or nil) }. Kept in Reading Log's own
+-- settings, never in KOReader's statistics: each connection to the
+-- statistics gets them as a temporary overlay (D.openStats), so every card
+-- counts them and deleting one can't touch a real reading session.
+function D.sessions()
+    local l = A.get("reading_sessions", nil)
+    return type(l) == "table" and l or {}
+end
+local function sessionsChanged(list)
+    A.set("reading_sessions", #list > 0 and list or nil)
+    A.set("reading_sessions_rev", (tonumber(A.get("reading_sessions_rev", 0)) or 0) + 1)
+end
+-- KOReader's own sittings changed or deleted here: { md5, title, from, to }
+-- (the first and last page's start times). Their pages are left out of
+-- every count (D.openStats), and KOReader's file is never written; a
+-- changed one comes back as a logged session (replaces = that sitting).
+function D.hiddenSittings()
+    local l = A.get("reading_hidden", nil)
+    return type(l) == "table" and l or {}
+end
+function D.hideSitting(x)
+    local l = {}
+    for _, h in ipairs(D.hiddenSittings()) do l[#l + 1] = h end
+    l[#l + 1] = { md5 = x.md5, title = x.title, from = math.floor(x.start), to = math.floor(x.last or x.start) }
+    A.set("reading_hidden", l)
+    A.set("reading_sessions_rev", (tonumber(A.get("reading_sessions_rev", 0)) or 0) + 1)
+end
+--- Bring a hidden sitting back (and drop the session that replaced it).
+function D.unhideSitting(r)
+    local l = {}
+    for _, h in ipairs(D.hiddenSittings()) do
+        if not (h.from == r.from and h.to == r.to and h.md5 == r.md5) then l[#l + 1] = h end
+    end
+    A.set("reading_hidden", #l > 0 and l or nil)
+    A.set("reading_sessions_rev", (tonumber(A.get("reading_sessions_rev", 0)) or 0) + 1)
+end
+
+function D.saveSession(e)
+    local list, done = {}, false
+    for _, x in ipairs(D.sessions()) do
+        if x.id == e.id then list[#list + 1] = e; done = true else list[#list + 1] = x end
+    end
+    if not done then list[#list + 1] = e end
+    sessionsChanged(list)
+end
+function D.removeSession(id)
+    local list = {}
+    for _, x in ipairs(D.sessions()) do if x.id ~= id then list[#list + 1] = x end end
+    sessionsChanged(list)
+end
+-- the key a session's book goes by: a book added by hand, a file, a title
+function D.sessionBookKey(bk)
+    bk = bk or {}
+    if bk.added then return "added:" .. tostring(bk.added) end
+    if bk.fp then return bk.fp end
+    return "t:" .. tostring(bk.title or "?"):lower()
+end
+--- A book's logged sessions, newest first. b: a book of Your books ({ added
+--- | fp, title }).
+function D.sessionsOf(b)
+    local want = {}
+    if b.added then want["added:" .. tostring(b.added)] = true end
+    if b.fp then want[b.fp] = true end
+    if b.title then want["t:" .. tostring(b.title):lower()] = true end
+    local out = {}
+    for _, x in ipairs(D.sessions()) do
+        local bk = x.book or {}
+        if want[D.sessionBookKey(bk)] or (not bk.added and bk.title and want["t:" .. tostring(bk.title):lower()]) then
+            out[#out + 1] = x
+        end
+    end
+    table.sort(out, function(p, q) return (p.day or "") .. (p.at or "") > (q.day or "") .. (q.at or "") end)
+    return out
+end
+
+-- (books only the overlay knows get ids from here on, clear of real ones)
+local OVERLAY_ID = 2000000000
+D.OVERLAY_ID = OVERLAY_ID
+
+local function installOverlay(conn, list, hidden)
+    -- the statistics' own books, to put a session on its book's real row
+    local by_md5, by_title, real_pages = {}, {}, {}
+    local st = conn:prepare("SELECT id, md5, lower(title), pages FROM main.book")
+    local row = st:step()
+    while row do
+        local id = tonumber(row[1])
+        if type(row[2]) == "string" and row[2] ~= "" then by_md5[row[2]] = id end
+        if type(row[3]) == "string" then by_title[row[3]] = by_title[row[3]] or id end
+        real_pages[id] = tonumber(row[4])
+        row = st:step()
+    end
+    st:close()
+    local sorted = {}
+    for _, x in ipairs(list) do sorted[#sorted + 1] = x end
+    table.sort(sorted, function(p, q) return (p.day or "") .. (p.at or "") < (q.day or "") .. (q.at or "") end)
+    local ids, books, n = {}, {}, 0
+    local rows, upto = {}, {}
+    -- (each logged book's file, by its checksum, for the covers: a book
+    -- KOReader never opened isn't in its history)
+    D._sessionFiles = D._sessionFiles or {}
+    for _, x in ipairs(sorted) do
+        local bk = x.book or {}
+        local key = D.sessionBookKey(bk)
+        local id = ids[key]
+        if not id then
+            local md5
+            if bk.fp and D.fileExists(bk.fp) then
+                md5 = D.bookMd5 and D.bookMd5(bk.fp) or nil
+                -- (a book never opened has no settings yet: its checksum, as
+                -- KOReader works it out)
+                if not md5 then
+                    local ok, util = pcall(require, "util")
+                    if ok and util.partialMD5 then md5 = util.partialMD5(bk.fp) end
+                end
+                if md5 then D._sessionFiles[md5] = bk.fp end
+            end
+            id = (md5 and by_md5[md5]) or ((not bk.added and bk.title) and by_title[tostring(bk.title):lower()]) or nil
+            if not id then
+                n = n + 1
+                id = OVERLAY_ID + n
+                books[#books + 1] = { id = id, title = bk.title or "?", authors = bk.author or "",
+                    pages = tonumber(bk.pages) or 0, md5 = md5 or ("rl:" .. key) }
+            end
+            ids[key] = id
+        end
+        local y, m, d = tostring(x.day or ""):match("^(%d+)-(%d+)-(%d+)$")
+        if y then
+            local hh, mm = tostring(x.at or "20:00"):match("^(%d+):(%d+)$")
+            local t0 = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+                hour = tonumber(hh) or 20, min = tonumber(mm) or 0, sec = 0 }
+            local pages = math.max(1, math.floor(tonumber(x.pages) or 0))
+            local secs = math.max(0, math.floor(tonumber(x.secs) or 0))
+            local first = tonumber(x.upto) and (math.floor(x.upto) - pages + 1) or ((upto[id] or 0) + 1)
+            if first < 1 then first = 1 end
+            upto[id] = math.max(upto[id] or 0, first + pages - 1)
+            local step = math.floor(secs / pages)
+            for i = 0, pages - 1 do
+                local dur = (i == pages - 1) and (secs - step * (pages - 1)) or step
+                rows[#rows + 1] = { id, first + i, t0 + step * i, dur }
+            end
+        end
+    end
+    -- each row's total_pages as the book's own page count, so KOReader's
+    -- page_stat view maps a logged page to one page, not a stretch of them
+    local total = {}
+    for id, p in pairs(real_pages) do total[id] = p end
+    for _, b in ipairs(books) do total[b.id] = b.pages end
+    conn:exec("CREATE TEMP TABLE rl_sess (id_book INTEGER, page INTEGER, start_time INTEGER, duration INTEGER, total_pages INTEGER)")
+    -- KOReader's sittings changed or deleted here: left out
+    conn:exec("CREATE TEMP TABLE rl_hide (id_book INTEGER, t0 INTEGER, t1 INTEGER)")
+    local insh = conn:prepare("INSERT INTO temp.rl_hide VALUES (?, ?, ?)")
+    for _, h in ipairs(hidden or {}) do
+        local id = (h.md5 and by_md5[h.md5]) or (type(h.title) == "string" and by_title[h.title:lower()]) or nil
+        if id and tonumber(h.from) then insh:reset():bind(id, math.floor(h.from), math.floor(tonumber(h.to) or h.from)):step() end
+    end
+    insh:close()
+    conn:exec("CREATE TEMP VIEW rl_real AS SELECT p.id_book AS id_book, p.page AS page, p.start_time AS start_time, p.duration AS duration, p.total_pages AS total_pages FROM main.page_stat_data p WHERE NOT EXISTS (SELECT 1 FROM temp.rl_hide h WHERE h.id_book = p.id_book AND p.start_time BETWEEN h.t0 AND h.t1)")
+    conn:exec("CREATE TEMP TABLE rl_book (id INTEGER, title TEXT, authors TEXT, notes INTEGER, last_open INTEGER, highlights INTEGER, pages INTEGER, series TEXT, language TEXT, md5 TEXT, total_read_time INTEGER, total_read_pages INTEGER)")
+    local ins = conn:prepare("INSERT INTO temp.rl_sess VALUES (?, ?, ?, ?, ?)")
+    for _, r in ipairs(rows) do
+        local tp = math.max(total[r[1]] or 0, upto[r[1]] or 0)
+        ins:reset():bind(r[1], r[2], r[3], r[4], tp):step()
+    end
+    ins:close()
+    local insb = conn:prepare("INSERT INTO temp.rl_book VALUES (?, ?, ?, 0, ?, 0, ?, 'N/A', '', ?, 0, 0)")
+    for _, b in ipairs(books) do
+        insb:reset():bind(b.id, b.title, b.authors, os.time(), math.max(b.pages, upto[b.id] or 0), b.md5):step()
+    end
+    insb:close()
+    -- the sessions on top of the real tables, under the same names
+    conn:exec("CREATE TEMP VIEW page_stat_data AS SELECT id_book, page, start_time, duration, total_pages FROM temp.rl_real UNION ALL SELECT id_book, page, start_time, duration, total_pages FROM temp.rl_sess")
+    conn:exec("CREATE TEMP VIEW book AS SELECT b.id AS id, b.title AS title, b.authors AS authors, b.notes AS notes, b.last_open AS last_open, b.highlights AS highlights, b.pages AS pages, b.series AS series, b.language AS language, b.md5 AS md5, max(0, b.total_read_time + IFNULL(s.secs, 0) - IFNULL(x.secs, 0)) AS total_read_time, max(0, b.total_read_pages + IFNULL(s.n, 0) - IFNULL(x.n, 0)) AS total_read_pages FROM main.book b LEFT JOIN (SELECT id_book, SUM(duration) AS secs, COUNT(*) AS n FROM temp.rl_sess GROUP BY id_book) s ON s.id_book = b.id LEFT JOIN (SELECT p.id_book AS id_book, SUM(p.duration) AS secs, COUNT(*) AS n FROM main.page_stat_data p JOIN temp.rl_hide h ON h.id_book = p.id_book AND p.start_time BETWEEN h.t0 AND h.t1 GROUP BY p.id_book) x ON x.id_book = b.id UNION ALL SELECT r.id, r.title, r.authors, r.notes, r.last_open, r.highlights, r.pages, r.series, r.language, r.md5, IFNULL(s.secs, 0), IFNULL(s.n, 0) FROM temp.rl_book r LEFT JOIN (SELECT id_book, SUM(duration) AS secs, COUNT(*) AS n FROM temp.rl_sess GROUP BY id_book) s ON s.id_book = r.id")
+    -- KOReader's page_stat view, made again over those
+    local def = conn:rowexec("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'page_stat'")
+    if type(def) == "string" then
+        local temp_def = def:gsub("^%s*[Cc][Rr][Ee][Aa][Tt][Ee]%s+[Vv][Ii][Ee][Ww]", "CREATE TEMP VIEW", 1)
+        conn:exec(temp_def)
+    end
+end
+
+--- The statistics database, read-only, with the logged sessions on top.
+function D.openStats(path)
+    local SQ3 = require("lua-ljsqlite3/init")
+    local conn = SQ3.open(path, "ro")
+    local list, hidden = D.sessions(), D.hiddenSittings()
+    if #list > 0 or #hidden > 0 then
+        local ok, err = pcall(installOverlay, conn, list, hidden)
+        if not ok then
+            A.log("Logged sessions: could not add them to the statistics", err)
+            -- a half-made overlay: start again without it
+            pcall(conn.close, conn)
+            conn = SQ3.open(path, "ro")
+        end
+    end
+    return conn
+end
+
+-- ─── a cover of your own, for a book added by hand ─────────────────────────
+-- The picture is copied into settings/readinglog_covers, so it stays when the
+-- one picked is moved; the book keeps its path (cover = ...).
+function D.coversDir()
+    local ok, DataStorage = pcall(require, "datastorage")
+    local dir = (ok and DataStorage:getSettingsDir() or ".") .. "/readinglog_covers"
+    local lfs = require("libs/libkoreader-lfs")
+    if lfs.attributes(dir, "mode") ~= "directory" then lfs.mkdir(dir) end
+    return dir
+end
+function D.addedCover(id)
+    for _, a in ipairs(D.addedBooks()) do
+        if tostring(a.id) == tostring(id) then
+            if a.cover and D.fileExists(a.cover) then return a.cover end
+            return nil
+        end
+    end
+    return nil
+end
+--- Give a book added by hand the picture at `src` (nil: take it away).
+--- Returns true, or nil and why.
+function D.setAddedCover(id, src)
+    local book
+    for _, a in ipairs(D.addedBooks()) do if tostring(a.id) == tostring(id) then book = a end end
+    if not book then return nil, "no such book" end
+    local old = book.cover
+    if src then
+        local ext = (src:match("%.([%w]+)$") or "jpg"):lower()
+        local dest
+        repeat
+            dest = D.coversDir() .. "/" .. tostring(id) .. "-" .. os.time() .. "-" .. math.random(1000, 9999) .. "." .. ext
+        until dest ~= old and not D.fileExists(dest)
+        local fin = io.open(src, "rb")
+        if not fin then return nil, "can't read it" end
+        local data = fin:read("*a")
+        fin:close()
+        local fout = io.open(dest, "wb")
+        if not fout then return nil, "can't save it" end
+        fout:write(data)
+        fout:close()
+        book.cover = dest
+    else
+        book.cover = nil
+    end
+    D.saveAddedBook(book)
+    if old and old ~= book.cover then os.remove(old) end
+    D.forgetCover("added:" .. tostring(id))
+    return true
+end
+
 --- A book's status, set as KOReader's book menu does ("new": unopened, no
 --- status; "reading"; "on_hold"; "finished"), keeping the rest of its
 --- settings (its note, rating, highlights).
@@ -499,6 +990,8 @@ end
 --- After a change in Your books (or a book's status): every copy of Reading
 --- Log (Simple UI's and Bookshelf's) works its figures out again and redraws.
 function D.booksChanged()
+    -- (the books on the shelves: their progress and status)
+    pcall(D.shelfSyncAll)
     for _, k in ipairs({ "readinglog_kit", "almanac_kit" }) do
         local K = package.loaded[k]
         if type(K) == "table" and K.D then
@@ -807,9 +1300,15 @@ local function computeYear(want_year)
             if bk then added_book[bk] = true end
             if not (y ~= t.year and ymKey(y, m) < first_key) then
                 local fp = "added:" .. tostring(b.id)
-                _gone[fp] = { title = b.title or "?", author = b.author, genres = {}, gone = true, added = true }
+                -- (its genres, as you gave them: "Fantasy, Romance")
+                local gl = {}
+                for g in tostring(b.genre or ""):gmatch("[^,;]+") do
+                    g = g:match("^%s*(.-)%s*$")
+                    if g ~= "" then gl[#gl + 1] = g end
+                end
+                _gone[fp] = { title = b.title or "?", author = b.author, genres = gl, gone = true, added = true }
                 place({ fp = fp, gone = true, added = true, year = y, month = m, day = d or 1, title = b.title or "?",
-                    author = b.author, genres = {}, pages = tonumber(b.pages) or 0 })
+                    author = b.author, genres = gl, pages = tonumber(b.pages) or 0 })
             end
         end
     end
@@ -913,12 +1412,56 @@ D.BACK_YEARS = 10
 function D.yearGoal()
     local ok, target, other = pcall(A.host.yearGoal)
     if not ok then target, other = 24, 0 end
-    return max(1, floor(tonumber(target) or 24)), max(0, floor(tonumber(other) or 0))
+    target = max(1, floor(tonumber(target) or 24))
+    -- (kept as this year's: the year keeps it when it's gone by)
+    pcall(D.recordYearGoal, tonumber(os.date("%Y")), target)
+    return target, max(0, floor(tonumber(other) or 0))
+end
+
+-- Each year's goal. Simple UI and Bookshelf keep one goal, this year's; a
+-- year gone by keeps the one it had here: recorded while it was this year,
+-- or set for it in the goal card's settings. { ["2026"] = 40, ... }
+function D.yearGoals()
+    local t = A.get("year_goals", nil)
+    return type(t) == "table" and t or {}
+end
+function D.recordYearGoal(y, n)
+    local t = D.yearGoals()
+    local key = tostring(y)
+    if t[key] == n then return end
+    local copy = {}
+    for k, v in pairs(t) do copy[k] = v end
+    -- (the first time: last year's goal was this one too, as far as we know)
+    if next(t) == nil and y == tonumber(os.date("%Y")) then copy[tostring(y - 1)] = n end
+    copy[key] = n
+    A.set("year_goals", copy)
+end
+--- A year's goal (books) and books read outside KOReader: this year's from
+--- Simple UI or Bookshelf; a year gone by, the one it kept, or nil if none.
+function D.yearGoalFor(y)
+    y = tonumber(y) or tonumber(os.date("%Y"))
+    if y >= tonumber(os.date("%Y")) then return D.yearGoal() end
+    local n = tonumber(D.yearGoals()[tostring(y)])
+    return n and max(1, floor(n)) or nil, 0
+end
+--- Set a year's goal: this year's in Simple UI or Bookshelf, a year gone by
+--- here (nil: none).
+function D.setYearGoalFor(y, n)
+    y = tonumber(y) or tonumber(os.date("%Y"))
+    if y >= tonumber(os.date("%Y")) then return D.setYearGoal(n) end
+    local t = D.yearGoals()
+    local copy = {}
+    for k, v in pairs(t) do copy[k] = v end
+    copy[tostring(y)] = tonumber(n) and max(1, floor(tonumber(n))) or nil
+    A.set("year_goals", copy)
+    A.epoch = A.epoch + 1
+    A.setEpoch = (A.setEpoch or 0) + 1
 end
 
 function D.setYearGoal(target)
     if tonumber(target) and tonumber(target) > 0 then
         pcall(A.host.setYearGoal, floor(tonumber(target)))
+        pcall(D.recordYearGoal, tonumber(os.date("%Y")), floor(tonumber(target)))
         A.epoch = A.epoch + 1
         A.setEpoch = (A.setEpoch or 0) + 1
     end
@@ -987,7 +1530,7 @@ function D.statsBooks()
     if not (l and l.attributes(path, "mode") == "file") then return nil end
     local out = { md5 = {}, title = {} }
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local ok = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
         local stmt = conn:prepare("SELECT md5, title FROM book")
@@ -1015,6 +1558,8 @@ function D._statsKey()
         tostring(l.attributes(path .. "-wal", "modification") or 0),
         tostring(l.attributes(path .. "-wal", "size") or 0),
         os.date("%Y-%m-%d"),
+        -- (and when the reading logged by hand does)
+        tostring(A.get("reading_sessions_rev", 0)),
     }, "@")
 end
 
@@ -1070,7 +1615,7 @@ local function loadStats()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local days, all_days, hours = {}, {}, {}
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
@@ -1409,7 +1954,7 @@ local function loadPagesBefore()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local out = { pages = 0, secs = 0 }
     local before = windowStart()
     local key
@@ -1590,7 +2135,7 @@ function D.finishFixer()
         if conn or broken then return conn ~= nil end
         local ok = pcall(function()
             local SQ3 = require("lua-ljsqlite3/init")
-            conn = SQ3.open(path, "ro")
+            conn = D.openStats(path)
             conn:exec("PRAGMA busy_timeout=200;")
             q_id = conn:prepare("SELECT id FROM book WHERE md5 = ? ORDER BY last_open DESC LIMIT 1")
             q_days = conn:prepare(SQL_BOOK_DAYS)
@@ -1761,11 +2306,13 @@ function D.longest(refresh, month, by, year)
 end
 
 --- How long each finished book took, first reading day to finish day (span,
---- in days), for the Finish speed card: this year's books, or with period
---- "12m" the last twelve months'. Quickest first. nil while loading, false
---- without a statistics database.
-function D.finishSpeeds(refresh, period)
-    local yr = D.year(refresh)
+--- in days), for the Finish speed card: this year's books (or year y's, a
+--- year the Yearly page stepped back to), or with period "12m" the last
+--- twelve months'. Quickest first. nil while loading, false without a
+--- statistics database.
+function D.finishSpeeds(refresh, period, y)
+    local yr
+    if y and period ~= "12m" and y ~= tonumber(os.date("%Y")) then yr = D.yearOf(refresh, y) else yr = D.year(refresh) end
     if not yr then return nil end
     local lengths = rawLengths(refresh)
     if lengths == nil then return nil end
@@ -1819,7 +2366,7 @@ local function computeStarted()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local out = {}
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
@@ -1883,7 +2430,7 @@ local function computeSessions()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local since = os.time() - (TREND_DAYS + 2) * 86400
     local out = {}
     -- The sessions found last time (this start or an earlier one), all but
@@ -2085,8 +2632,72 @@ function D.trends(refresh)
         end
     end
     local v = D.trendsFrom(raw.days, raw.nums[1], sessions or {}, finished, os.date("*t"))
-    _trends = { raw = raw, sessions = sessions, yr = yr, day = today, v = v }
+    _trends = { raw = raw, sessions = sessions, yr = yr, day = today, v = v,
+        inputs = { days = raw.days, first_n = raw.nums[1], sessions = sessions or {}, finished = finished } }
     return v
+end
+
+--- Pure: trend `id` block by block, oldest first, ending yesterday: 52 weeks
+--- (books: 12 blocks of 30 days), each as trendsFrom works the figure out
+--- ({ v, len, from_t }; v nil for a block before the first day read).
+function D.trendSeriesFrom(inp, id, now)
+    now = now or os.date("*t")
+    local today_n = A.dayNumber(now.year, now.month, now.day)
+    local first_n = inp.first_n
+    local blk, nb = 7, 52
+    if id == "books" then blk, nb = 30, 12 end
+    local sess = {}
+    for _, ss in ipairs(inp.sessions or {}) do
+        if (ss.secs or 0) >= 60 then
+            local t = os.date("*t", ss.start)
+            sess[#sess + 1] = { n = A.dayNumber(t.year, t.month, t.day), secs = ss.secs }
+        end
+    end
+    local out = {}
+    for b = nb, 1, -1 do
+        local k0 = (b - 1) * blk -- the block is days k0+1 .. k0+blk back
+        local hi_n, lo_n = today_n - k0 - 1, today_n - k0 - blk
+        local w = { len = 0, pages = 0, secs = 0, read_days = 0, sessions = 0, session_secs = 0, books = 0 }
+        for k = k0 + 1, k0 + blk do
+            local n = today_n - k
+            if not first_n or n >= first_n then
+                w.len = w.len + 1
+                local key = os.date("%Y-%m-%d", os.time{ year = now.year, month = now.month, day = now.day - k, hour = 12 })
+                local rec = inp.days and inp.days[key]
+                if rec then
+                    w.pages, w.secs = w.pages + (rec.pages or 0), w.secs + (rec.secs or 0)
+                    if (rec.secs or 0) > 0 or (rec.pages or 0) > 0 then w.read_days = w.read_days + 1 end
+                end
+            end
+        end
+        local lo = first_n and math.max(lo_n, first_n) or lo_n
+        for _, ss in ipairs(sess) do
+            if ss.n >= lo and ss.n <= hi_n then w.sessions, w.session_secs = w.sessions + 1, w.session_secs + ss.secs end
+        end
+        for _, fn in ipairs(inp.finished or {}) do
+            if fn >= lo and fn <= hi_n then w.books = w.books + 1 end
+        end
+        local v
+        if w.len > 0 then
+            if id == "time" then v = w.secs / 60 / w.len
+            elseif id == "pages" then v = w.pages / w.len
+            elseif id == "days" then v = w.read_days / (w.len / 7)
+            elseif id == "session" then v = w.sessions > 0 and (w.session_secs / w.sessions / 60) or 0
+            elseif id == "speed" then v = w.secs > 0 and (w.pages / (w.secs / 3600)) or 0
+            elseif id == "books" then v = w.books / (w.len / 30.44) end
+        end
+        out[#out + 1] = { v = v, len = w.len,
+            from_t = os.time{ year = now.year, month = now.month, day = now.day - k0 - blk, hour = 12 } }
+    end
+    return out, blk
+end
+
+--- Trend `id` block by block (see D.trendSeriesFrom), from the figures the
+--- trends were last worked out from; nil before they have been.
+function D.trendSeries(id)
+    local inp = _trends.inputs
+    if not inp then return nil end
+    return D.trendSeriesFrom(inp, id, os.date("*t"))
 end
 
 -- ─── this week against last week ────────────────────────────────────────────
@@ -2716,7 +3327,7 @@ local function computeAuthorTime()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local tally, order = {}, {}
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
@@ -2914,7 +3525,7 @@ local function computeToday()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local t = os.date("*t")
     local since = os.time{ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 }
     local rows = {}
@@ -2985,6 +3596,10 @@ end
 
 local function fileForBook(md5, title)
     if md5 then
+        -- a book logged by hand: its file, or (added by hand) its own key
+        local logged = D._sessionFiles and D._sessionFiles[md5]
+        if logged and D.fileExists(logged) then return logged end
+        if md5:sub(1, 9) == "rl:added:" then return "added:" .. md5:sub(10) end
         local known = _md5_fp[md5]
         if known and D.fileExists(known) then return known end
         for _, e in ipairs(history()) do
@@ -3001,6 +3616,7 @@ local function fileForBook(md5, title)
     end
     return nil
 end
+D.fileForBook = fileForBook
 
 -- ─── finished: read to the end ───────────────────────────────────────────────
 -- What "finished" means is the reader's choice (D.finishedBy):
@@ -3041,7 +3657,7 @@ function D.readToEnd()
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local per = {}   -- id -> { md5, title, restart, done_after, done_any }
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
@@ -3113,7 +3729,7 @@ local function readDays(from_t, to_t)
     local path = statsPath()
     if not (l and l.attributes(path, "mode") == "file") then return false end
     local SQ3 = require("lua-ljsqlite3/init")
-    local conn = SQ3.open(path, "ro")
+    local conn = D.openStats(path)
     local days, books = {}, {}
     local ok, err = pcall(function()
         conn:exec("PRAGMA busy_timeout=200;")
@@ -3640,9 +4256,19 @@ function D.cover(fp, w, h, align, sharp)
     w, h = floor(w), floor(h)
     local key = fp .. "\0" .. w .. "x" .. h .. (sharp and "\0s" or "")
     if sharp and _covers[key] then return _covers[key] end
+    -- a book added by hand: its own picture, if it has one
+    local custom
+    if fp:sub(1, 6) == "added:" then
+        custom = D.addedCover(fp:sub(7))
+        if not custom then return nil end
+    elseif fp:sub(1, 4) == "pic:" then
+        -- (a picture on its own: the Add a book form, before it's saved)
+        custom = fp:sub(5)
+        if not D.fileExists(custom) then return nil end
+    end
     local seeded = (_seed.fp == fp) and _seed.bb or nil
     local handled, bb, pending
-    if not seeded then handled, bb, pending = A.host.cover(fp, w, h, align) end
+    if not seeded and not custom then handled, bb, pending = A.host.cover(fp, w, h, align) end
     if handled then
         if not bb and pending and D.cover_owner then
             local set = D.cover_pending[D.cover_owner]
@@ -3664,7 +4290,13 @@ function D.cover(fp, w, h, align, sharp)
     if hit then return hit end
     local miss = _cover_miss[fp]
     if not seeded and miss and os.time() - miss < 120 then return nil end
-    local src = seeded or A.host.rawCover(fp)
+    local src = seeded
+    if not src and custom then
+        local okr, img = pcall(function() return require("ui/renderimage"):renderImageFile(custom, false) end)
+        src = okr and img or nil
+    elseif not src then
+        src = A.host.rawCover(fp)
+    end
     if not src then
         _cover_miss[fp] = os.time()
         return nil
@@ -3695,6 +4327,94 @@ function D.cover(fp, w, h, align, sharp)
     keepCover(key, scaled)
     return scaled
 end
+
+--- Forget a cover drawn before (a book's picture changed).
+--- A copy of a picture in Reading Log's covers folder, for book id: its
+--- path, or nil and why.
+function D.copyCover(id, src)
+    local ext = (tostring(src):match("%.([%w]+)$") or "jpg"):lower()
+    local dest
+    repeat
+        dest = D.coversDir() .. "/" .. tostring(id) .. "-" .. os.time() .. "-" .. math.random(1000, 9999) .. "." .. ext
+    until not D.fileExists(dest)
+    local fin = io.open(src, "rb")
+    if not fin then return nil, "can't read it" end
+    local data = fin:read("*a")
+    fin:close()
+    local fout = io.open(dest, "wb")
+    if not fout then return nil, "can't save it" end
+    fout:write(data)
+    fout:close()
+    return dest
+end
+
+function D.forgetCover(fp)
+    for k in pairs(_covers) do
+        if type(k) == "string" and k:sub(1, #fp + 1) == fp .. "\0" then
+            _cover_bytes = _cover_bytes - bbBytes(_covers[k])
+            _covers[k] = nil
+        end
+    end
+    _cover_miss[fp] = nil
+end
+
+-- ─── past reading sessions ───────────────────────────────────────────────
+--- Sittings from KOReader's statistics (a book's pages read with no gap over
+--- 10 minutes), newest first (all of them, or up to `limit`), plus the
+--- sessions logged by hand: { start, secs, pages, title, author, md5,
+--- logged = session | nil }.
+local _past = { key = nil }
+function D.pastSessions(limit)
+    -- (kept until the statistics or the sessions logged here change: the
+    -- pages, the book pages and the overlap check all ask for it)
+    local key = D._statsKey()
+    if not limit and _past.key == key and _past.list then return _past.list end
+    local list = D._pastSessions(limit)
+    if not limit then _past.key, _past.list = key, list end
+    return list
+end
+function D._pastSessions(limit)
+    local out = {}
+    local path = statsPath()
+    if path and D.fileExists(path) then
+        local SQ3 = require("lua-ljsqlite3/init")
+        local ok, err = pcall(function()
+            local conn = D.openStats(path)
+            -- (KOReader's own rows, less any changed or deleted here)
+            local real = conn:rowexec("SELECT count(*) FROM sqlite_temp_master WHERE name = 'rl_real'")
+            local src = (tonumber(real) or 0) > 0 and "temp.rl_real" or "main.page_stat_data"
+            local stmt = conn:prepare("WITH r AS (SELECT id_book AS b, start_time AS s, duration AS d, page AS p,"
+                .. " LAG(start_time + duration) OVER (PARTITION BY id_book ORDER BY start_time) AS pe FROM " .. src .. "),"
+                .. " g AS (SELECT b, s, d, p, CASE WHEN pe IS NULL OR s - pe > 600 THEN 1 ELSE 0 END AS n FROM r),"
+                .. " h AS (SELECT b, s, d, p, SUM(n) OVER (PARTITION BY b ORDER BY s ROWS UNBOUNDED PRECEDING) AS id FROM g)"
+                .. " SELECT h.b, min(h.s), sum(h.d), count(DISTINCT h.p), bk.title, bk.authors, bk.md5, max(h.s) FROM h"
+                .. " LEFT JOIN main.book bk ON bk.id = h.b GROUP BY h.b, h.id ORDER BY 2 DESC"
+                .. (limit and (" LIMIT " .. math.floor(limit)) or ""))
+            local row = stmt:step()
+            while row do
+                out[#out + 1] = { start = tonumber(row[2]) or 0, secs = tonumber(row[3]) or 0, pages = tonumber(row[4]) or 0,
+                    title = row[5], author = type(row[6]) == "string" and row[6] ~= "" and row[6] or nil, md5 = row[7],
+                    last = tonumber(row[8]) }
+                row = stmt:step()
+            end
+            stmt:close()
+            conn:close()
+        end)
+        if not ok then A.log("past sessions:", err) end
+    end
+    for _, x in ipairs(D.sessions()) do
+        local y, m, d = tostring(x.day or ""):match("^(%d+)-(%d+)-(%d+)$")
+        local hh, mm = tostring(x.at or "20:00"):match("^(%d+):(%d+)$")
+        if y then
+            out[#out + 1] = { start = os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = tonumber(hh) or 20, min = tonumber(mm) or 0 },
+                secs = tonumber(x.secs) or 0, pages = tonumber(x.pages) or 0,
+                title = x.book and x.book.title, author = x.book and x.book.author, logged = x }
+        end
+    end
+    table.sort(out, function(p, q) return p.start > q.start end)
+    return out
+end
+
 
 -- ─── actions ─────────────────────────────────────────────────────────────────
 
@@ -3776,7 +4496,7 @@ local function recapSteps(y)
         local path = statsPath()
         if not (l and l.attributes(path, "mode") == "file") then error("no statistics") end
         local SQ3 = require("lua-ljsqlite3/init")
-        local conn = SQ3.open(path, "ro")
+        local conn = D.openStats(path)
         local ok, err = pcall(function()
             conn:exec("PRAGMA busy_timeout=200;")
             f(conn)
@@ -4534,12 +5254,20 @@ function D.yourBooks()
     for _, e in pairs(type(log) == "table" and log or {}) do
         if type(e) == "table" and e.m5 and e.f and D.fileExists(e.f) then fp_by_md5[e.m5] = e.f end
     end
+    -- (the shelf copies of books added by hand: opened, they're still that book)
+    local shelf_fp, shelf_title = {}, {}
+    for _, ab in ipairs(D.addedBooks()) do
+        if ab.shelf then
+            shelf_fp[ab.shelf] = true
+            if type(ab.title) == "string" then shelf_title[ab.title:lower()] = true end
+        end
+    end
     -- the statistics
     local l = lfs()
     local path = statsPath()
     if l and l.attributes(path, "mode") == "file" then
         local SQ3 = require("lua-ljsqlite3/init")
-        local conn = SQ3.open(path, "ro")
+        local conn = D.openStats(path)
         pcall(function()
             conn:exec("PRAGMA busy_timeout=500;")
             local stmt = conn:prepare([[SELECT b.title, b.authors, b.md5, b.pages, b.last_open,
@@ -4548,18 +5276,31 @@ function D.yourBooks()
             local row = stmt:step()
             while row do
                 local title = type(row[1]) == "string" and row[1] ~= "" and row[1] or nil
+                -- (a book added by hand is listed below, once, with its sessions)
+                if type(row[3]) == "string" and row[3]:sub(1, 9) == "rl:added:" then title = nil end
                 if title then
                     local md5 = type(row[3]) == "string" and row[3] ~= "" and row[3] or nil
                     local author = type(row[2]) == "string" and (row[2]:match("^([^\n]+)") or row[2]) or nil
                     if author == "N/A" or author == "" then author = nil end
                     local first, last = tonumber(row[6]), tonumber(row[7]) or tonumber(row[5])
-                    local b = { title = title, author = author, md5 = md5, pages = tonumber(row[4]),
-                        first = first, last = last, secs = tonumber(row[8]) or 0, stats = true }
+                    -- (only logged by hand: no KOReader statistics to delete)
+                    local logged_only = md5 and md5:sub(1, 3) == "rl:"
+                    local b = { title = title, author = author, md5 = (not logged_only) and md5 or nil, pages = tonumber(row[4]),
+                        first = first, last = last, secs = tonumber(row[8]) or 0, stats = not logged_only }
                     b.fp = (md5 and fp_by_md5[md5]) or fp_by_title[title:lower()]
+                    -- (not in the history, like a book logged but never opened:
+                    -- the file its sessions name, or the library's by title)
+                    if not b.fp then
+                        local f = fileForBook(md5, title)
+                        if f and f:sub(1, 6) ~= "added:" and D.fileExists(f) then b.fp = f end
+                    end
                     b.years = yearsOf(first, last)
+                    if (b.fp and shelf_fp[b.fp]) or (not b.fp and shelf_title[title:lower()]) then b = nil end
+                    if b then
                     out[#out + 1] = b
                     if md5 then by_md5[md5] = b end
                     by_title[title:lower()] = by_title[title:lower()] or b
+                    end
                 end
                 row = stmt:step()
             end

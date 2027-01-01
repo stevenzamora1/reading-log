@@ -660,7 +660,7 @@ function K.manage(ctx, back)
                     })
                 end } }
         end
-        rows[#rows + 1] = { { text = T("Get more styles") .. "\xE2\x80\xA6", callback = function() api.close(); K.browse(ctx) end } }
+        rows[#rows + 1] = { { text = T("Get more styles"), callback = function() api.close(); K.browse(ctx) end } }
         if back then rows[#rows + 1] = { { text = T("Back"), callback = function() api.close(); back() end } } end
         return rows
     end)
